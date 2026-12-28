@@ -18,7 +18,8 @@ struct sample {
 struct knobs { int workers, lanes, batch, pool, decode; };
 struct axis_state {
     int cool, good, due, trial, prior, count, recovering, lane_trial;
-    double sum, reference, load, transfer;
+    double reference, load, transfer, observed[5];
+    int settle, losses, rejected, retry_after;
     const char *reason;
 };
 struct controller {
@@ -26,7 +27,9 @@ struct controller {
     struct knobs now;
     struct axis_state axis[AXES];
     int streak[4], urgent[4], seconds, valid, decode_hot, video_cool;
-    double cost, rate, load;
+    double cost, rate, load, recent[5];
+    int history, cursor, settle, last_workers;
+    double last_load;
 };
 static int lesser(int a,int b){return a<b?a:b;}
 static int greater(int a,int b){return a>b?a:b;}
@@ -41,11 +44,12 @@ static void begin_control(struct controller *c,struct limits l)
     c->cfg=l;
     int warm=l.warm>=l.lo && l.warm<=l.hi && l.baseline>=0 &&
              l.baseline<l.high[CPU_LOAD]-20;
-    c->now.workers=warm?greater(l.lo,l.warm*3/4):l.lo;
+    c->now.workers=warm?greater(l.lo,l.warm*9/10):l.lo;
     c->now.lanes=l.lanes;
-    c->now.batch=greater(l.work,lesser(l.batch,warm && l.warm_batch>0?l.warm_batch:32));
+    c->now.batch=greater(l.work,lesser(l.batch,warm && l.warm_batch>0?l.warm_batch:64));
     c->now.pool=l.pool;
     c->now.decode=l.decode;
+    c->last_workers=c->now.workers;
     for(int i=0;i<AXES;i++) c->axis[i].due=2;
 }
 static int predict(const struct controller *c,double cpu)
@@ -70,15 +74,28 @@ static void backoff(struct axis_state *a,int seconds,const char *why)
     a->trial=a->count=a->good=0;
     a->recovering=1;
 }
+static double median_rate(const double *values,int n)
+{
+    double tmp[5];
+    for(int i=0;i<n;i++){
+        int j=i;
+        while(j && tmp[j-1]>values[i]){tmp[j]=tmp[j-1];j--;}
+        tmp[j]=values[i];
+    }
+    return (tmp[(n-1)/2]+tmp[n/2])*0.5;
+}
 static void probe(struct axis_state *a,int *target,int next,
                   const struct controller *c,const struct sample *s,const char *why)
 {
     a->prior=*target;
-    a->reference=c->rate;
+    a->reference=c->history?median_rate(c->recent,c->history):c->rate;
     a->load=c->load;
     a->transfer=s->transfer;
-    a->trial=1;
-    a->sum=0;
+    /* Initial growth is a joint ramp. Only isolated trials after startup
+     * have a comparable baseline and can trigger performance rollback. */
+    a->trial=c->seconds>c->cfg.tune;
+    a->settle=1;
+    a->losses=0;
     a->count=0;
     a->reason=why;
     *target=next;
@@ -89,6 +106,7 @@ static const char *control_step(struct controller *c,const struct sample *s)
     struct knobs *p=&c->now;
     struct axis_state *a=c->axis;
     int over[4], hot[4], emergency[4], changed=0;
+    struct knobs before=*p;
     int *target[]={&p->workers,&p->batch,&p->decode,&p->pool};
     double cpu=s->value[CPU_LOAD],gpu=s->value[GPU_LOAD];
     c->seconds++;
@@ -122,6 +140,17 @@ static const char *control_step(struct controller *c,const struct sample *s)
         c->load=c->valid?(c->load+cpu)*0.5:cpu;
         c->valid++;
     }else c->valid=0;
+    if(c->settle) c->settle--;
+    else if(c->valid && !over[0] && !over[1] && !over[2] && !over[3]){
+        c->recent[c->cursor++%5]=s->rate;
+        c->history=lesser(5,c->history+1);
+    }
+    if(c->valid && p->workers>c->last_workers && c->load>c->last_load){
+        double delta=(c->load-c->last_load)/(p->workers-c->last_workers);
+        c->cost=c->cost?0.6*c->cost+0.4*delta:delta;
+    }
+    c->last_workers=p->workers;
+    c->last_load=c->load;
     int clear[]={cpu>=0 && cpu<l->high[0]-5,
                  gpu>=0 && gpu<l->high[1]-5 && clear_video && !c->video_cool,
                  cpu>=0 && cpu<l->high[0]-5,clear_ram};
@@ -168,39 +197,58 @@ static const char *control_step(struct controller *c,const struct sample *s)
             b->reason="interrupted";
             continue;
         }
-        b->sum+=s->rate;
-        if(++b->count<2){busy=1;continue;}
-        b->trial=0;
-        double rate=b->sum/b->count;
-        if(i==WORKERS && p->workers>b->prior && c->load>b->load){
-            double delta=(c->load-b->load)/(p->workers-b->prior);
-            c->cost=c->cost?0.6*c->cost+0.4*delta:delta;
-        }
-        /* A transfer regression is tolerable only with a real speedup. */
+        if(b->settle){b->settle--;busy=1;continue;}
+        b->observed[b->count++]=s->rate;
+        if(b->count<5){busy=1;continue;}
+        double rate=median_rate(b->observed,5);
         int transfer_cost=i==DISPATCH && b->transfer>0 &&
-            s->transfer*b->reference > 1.25*b->transfer*rate;
-        if(rate*100 < b->reference*(100+l->gain+(transfer_cost?2:0))){
+            s->transfer*b->reference>1.25*b->transfer*rate;
+        int margin=greater(1,l->gain)+(transfer_cost?2:0);
+        int losing=rate*100 < b->reference*(100-margin);
+        if(losing && !b->losses){
+            b->losses=1;
+            b->count=0;
+            b->reason="confirmLoss";
+            busy=1;
+            continue;
+        }
+        b->trial=0;
+        b->recovering=0;
+        if(losing){
             if(i==DISPATCH && b->lane_trial) p->lanes=b->prior;
-            else *target[i]=b->prior;
+            else {
+                b->rejected=*target[i];
+                b->retry_after=c->seconds+60;
+                *target[i]=b->prior;
+            }
             backoff(b,i==MEMORY?l->mem_cool:l->cooldown,"rollback");
             changed=1;
-        }else{
+        }else if(rate*100 >= b->reference*(100+margin)){
             b->reason="accepted";
-            b->recovering=0;
+        }else{
+            /* Insufficient evidence to spend more resources. Keep the
+             * incumbent and allow another attempt after a full period. */
+            if(i==DISPATCH && b->lane_trial) p->lanes=b->prior;
+            else *target[i]=b->prior;
+            b->reason="inconclusive";
+            b->due=c->seconds+period(c);
+            changed=1;
         }
     }
-    /* Independent clocks. Serialize experiments to attribute throughput. */
+    /* The CPU and dispatch axes can ramp together. After startup, isolate
+     * one trial at a time so results can be attributed to that change. */
     for(int i=0;i<AXES;i++){
         struct axis_state *b=&a[i];
         if(b->cool || (!b->recovering && c->seconds<b->due)) continue;
         if(b->recovering && (b->good<l->recovery ||
            (b->good-l->recovery)%5!=0)) continue;
-        if(busy || changed) continue;
+        if(busy || changed || (c->seconds>l->tune && c->history<5)) continue;
         b->due=c->seconds+(b->recovering?5:period(c));
         if(b->good<(b->recovering?l->recovery:2) || c->valid<2) continue;
         if(i==WORKERS){
             int step=predict(c,cpu>c->load?cpu:c->load);
             if(!step || s->parser_idle>60 || s->output_wait>95) continue;
+            if(c->seconds<b->retry_after && p->workers+step>=b->rejected) continue;
             probe(b,&p->workers,p->workers+step,c,s,"ramp");
         }else if(i==DISPATCH){
             if(s->feed_idle>35 || s->output_wait>90){
@@ -214,6 +262,7 @@ static const char *control_step(struct controller *c,const struct sample *s)
                 int pct=gpu<20?100:gpu<40?50:gpu<60?25:12;
                 int n=p->batch+greater(l->work,p->batch*pct/100);
                 n=lesser(l->batch,((n+l->work-1)/l->work)*l->work);
+                if(c->seconds<b->retry_after && n>=b->rejected) continue;
                 b->lane_trial=0;
                 probe(b,&p->batch,n,c,s,"batch");
             }
@@ -224,7 +273,11 @@ static const char *control_step(struct controller *c,const struct sample *s)
             if(p->pool>=l->pool) continue;
             probe(b,&p->pool,lesser(l->pool,p->pool+greater(1,l->pool/4)),c,s,"pool");
         }
-        busy=1;
+        busy=b->trial || i>=DECODER;
+    }
+    if(memcmp(&before,p,sizeof(before))){
+        c->settle=1;
+        c->history=c->cursor=0;
     }
     if(ram) return s->allocation_failed?"allocation":hard?"emergency":"ram";
     if(video) return "vram";

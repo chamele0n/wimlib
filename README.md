@@ -1,6 +1,6 @@
 # wimlib GPU fork for Windows
 
-Experimental V7.2 source based on wimlib 1.14.5. See the
+Experimental V7.3 source based on wimlib 1.14.5. See the
 [Windows build and benchmark guide](GPU-START-HERE.md) and
 [fork changelog](CHANGELOG.md). GPU acceleration is opt-in for
 32 KiB LZX compression. Standard CPU operation remains the default.

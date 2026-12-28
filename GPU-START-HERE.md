@@ -1,4 +1,4 @@
-# V7.2 Windows x64 GPU experiments
+# V7.3 Windows x64 GPU experiments
 
 Use a fresh folder without spaces. Keep each executable with its own DLLs.
 These examples use Windows PowerShell 5.1 and the MSYS2 CLANG64 setup from
@@ -8,7 +8,7 @@ the benchmark scripts. All experimental modes produce normal LZX streams.
 
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v7.2"
+    Set-Location "$HOME\Desktop\wimlib-v7.3"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -78,14 +78,24 @@ other processes. Use the same background load for comparisons.
   scales the headroom estimate from 25 to 150 percent. CPU load limits
   startup increases to 8, 6, 4, 2 or 1 workers as utilization rises. The
   later phases cap jumps at 4 and 2. Missing CPU or RAM blocks expansion.
-  The controller estimates cost from the prelaunch Windows CPU sample
-  and subsequent load changes. A cold run starts at the minimum.
-- The active GPU batch starts at up to 32 chunks (at least one work unit).
-  -BatchChunks sets the allocation ceiling. Try 128 after comparing 64.
-  GPU load controls batch growth. A starved dispatcher holds its batch.
-  Each two-sample throughput trial can reverse its own change if improvement
-  is below -MinGainPercent 3. A GPU transfer regression raises the required
-  improvement by two points. Probe one resource at a time for attribution.
+  The controller takes three 50 ms native CPU samples before parallel
+  work starts and updates the worker cost as load changes. This sampling
+  time counts toward export time. Cold runs start at the worker minimum.
+- Cold GPU dispatch starts at 64 chunks or the configured ceiling if
+  smaller. Work units larger than 64 set the minimum feasible batch.
+  CPU and GPU may grow in the same startup interval. Pressure checks
+  can reduce either independently. Later probes change one resource
+  at a time. They skip a settling sample and compare five-sample
+  throughput medians. The default -MinGainPercent is 3 with a minimum
+  noise margin of one point. A transfer regression adds two points.
+  Two losing windows trigger rollback. A result inside the margin
+  restores the previous setting without marking the trial as a loss.
+- Run the fixed case and the cold case first. For a cache comparison,
+  use $case.Iterations = 3 and omit -NoProfileCache. Check warmRequest
+  and previous in the first main sample. A requested cached count may
+  be reduced or skipped under load. History is versioned independently
+  of V7.2. It retains up to eight verified worker and batch pairs and
+  excludes provisional, changing and settling samples.
 - -HighSamples 3 requires consecutive high samples on the same sensor.
   Override with -CpuHighSamples, -GpuHighSamples, -RamHighSamples or
   -VramHighSamples. Adjust thresholds with -MaxCpuPercent, -MaxGpuPercent,
@@ -105,7 +115,7 @@ other processes. Use the same background load for comparisons.
   written when events occur. Adaptive-Pipelines.csv summarizes each
   pipeline. The main pipeline has the largest sum of sampled throughput.
   Only its steady samples can seed the cache. Cached settings expire
-  after 30 days. Warm runs can start at 75% of the learned worker count
+  after 30 days. Warm runs can start at 90% of the learned worker count
   if baseline CPU and physical memory have headroom.
 - Inspect gpuSource and memorySource. PDH matches the selected adapter
   and takes its busiest engine. Missing data is -1. On NVIDIA, two missed
@@ -113,17 +123,45 @@ other processes. Use the same background load for comparisons.
   model name matches. The driver library requires no toolkit. -DisableNvml
   isolates PDH. Unknown GPU utilization inhibits GPU expansion. DXGI budget
   pressure can still reduce dispatch concurrency. -Telemetry records
-  independent nvidia-smi samples when installed. No custom counters are
-  registered. Search export stderr for [adaptive] counter and nvml entries.
+  independent nvidia-smi samples when installed. Custom counters require
+  explicit registration. Search export stderr for [adaptive] counter and nvml entries.
 - Parallel decoding defaults on for adaptive real WIM runs. -DecodeThreads
   and -VerifyThreads accept 1 through 8 and default to 4. Verification uses
   its own fixed decoder count. Do not infer hardware load from GPU coverage.
 - Test -Layout Adaptive separately. This changes the set of matches and may
   change output size. It chooses Tile for chunks with sufficiently frequent
-  repeated samples (-TileThreshold 35), otherwise Compact with selective
+  repeated samples (-TileThreshold 35) across at least three of four regions, otherwise Compact with selective
   alternate matches. Tile and Adaptive require Short. Use -TileSize 64, 128
   or 256. For ISO builds pass -Adaptive with -WimlibV7Path and optionally
   -V7Layout Adaptive. DISM servicing remains independent of tuning.
+
+## Optional live PerfMon counters
+
+This feature only affects adaptive GPU exports from Test-RealWim.ps1.
+The normal build, compression and built-in pressure monitoring need no
+registration. Use Windows PowerShell 5.1 for the optional publisher.
+
+To create the machine-wide category once, run the following in elevated
+Windows PowerShell from the source folder.
+
+    .\WimPerfMon.ps1 -Install
+
+Start a new PowerShell session, recreate $case above, and run the benchmark
+with publishing enabled. If access is denied, use an elevated prompt.
+
+    .\Test-RealWim.ps1 @case -Adaptive -PublishCounters -Telemetry
+
+In Performance Monitor add counters from wimlib GPU 7.3 for the export-PID
+instance while the export is active. Counters are rounded to integers.
+They include all pipeline samples, including brief secondary jobs. Use
+Adaptive-Pipelines.csv for the main summary and the telemetry CSV for
+unrounded values. A value of -1 means the sensor is unavailable.
+The child log continues to drain if writing counters fails.
+
+To remove this version's category after closing active publishers, run
+the following in elevated Windows PowerShell.
+
+    .\WimPerfMon.ps1 -Uninstall
 
 ## Devices and optional CUDA
 
@@ -211,7 +249,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.2-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.3-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 

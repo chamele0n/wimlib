@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.2-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.3-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -47,6 +47,7 @@ param(
     [switch]$FullValidation,
     [switch]$AutoTune,
     [switch]$Telemetry,
+    [switch]$PublishCounters,
     [string]$WorkRoot=$env:TEMP,
     [ValidatePattern('^(all|[1-9][0-9]*)$')][string]$Index='all',
     [ValidateRange(1,64)][int]$Threads=12,
@@ -66,9 +67,14 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.2 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.3 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
+if($PublishCounters){
+    if(!$policy.Enabled){throw 'Use -PublishCounters with adaptive tuning.'}
+    . "$PSScriptRoot\WimPerfMon.ps1"
+    Initialize-WimPublisher
+}
 if($policy.Enabled -and $AutoTune){throw 'Use the fixed grid or live tuning separately.'}
 if($policy.Enabled -and !$PSBoundParameters.ContainsKey('ParallelDecode')){$ParallelDecode=$true}
 if($Telemetry){
@@ -117,7 +123,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
     }
     if($gpu){
         if($mode -ne 'V6'){
-            $script:runCache=Set-WimPolicy $envs $policy "real-$format-$choice-$BatchChunks-$Buffers-$depth-$WorkChunks-$FastParser" $n
+            $script:runCache=Set-WimPolicy $envs $policy "real-$format-$choice-$BatchChunks-$Buffers-$depth-$WorkChunks-$FastParser-$ParallelDecode-$ScalarParser-$FullValidation-$ReadAhead-$Index" $n
             $envs['WIMLIB_GPU_BACKEND']=$Backend
             $envs['WIMLIB_GPU_LAYOUT']=$format
             $envs['WIMLIB_GPU_FAST']="$([int]$FastParser.IsPresent)"
@@ -141,12 +147,16 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
         }
         if (!$p.Start()) {throw "Failed to start $Program"}
         $out=$p.StandardOutput.ReadToEndAsync()
-        $err=$p.StandardError.ReadToEndAsync()
+        if($PublishCounters -and $gpu -and $mode -ne 'V6'){
+            $err=[WimCounters73]::Read($p.StandardError,$script:WimCategory,"export-$($p.Id)",[string[]]@($script:WimCounters.Keys),[string[]]@($script:WimCounters.Values))
+        }else{$err=$p.StandardError.ReadToEndAsync()}
         # Return to PowerShell often enough to process a pipeline stop.
         while (!$p.WaitForExit(100)) { [void]$p.Id }
         $seconds=($p.ExitTime - $p.StartTime).TotalSeconds
         [IO.File]::WriteAllText("$root\$Label.out",$out.GetAwaiter().GetResult())
-        [IO.File]::WriteAllText("$root\$Label.err",$err.GetAwaiter().GetResult())
+        $stderr=$err.GetAwaiter().GetResult()
+        [IO.File]::WriteAllText("$root\$Label.err",$stderr)
+        if($stderr.Contains('[publish-error]')){Write-Warning "Counter publication failed. See $Label.err"}
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}
         return $seconds
     } finally {

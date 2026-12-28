@@ -543,7 +543,7 @@ static int open_cuda(struct gpu_search *g)
     if(!n || n>=1000) return 0;
     wchar_t *base=wcsrchr(path,L'\\');
     if(!base) return 0;
-    wcscpy(base+1,L"wim-gpu-v7.2.dll");
+    wcscpy(base+1,L"wim-gpu-v7.3.dll");
     g->plugin=LoadLibraryExW(path,NULL,0x900);
     if(!g->plugin) return 0;
     int (*init)(void **,const char *,unsigned,unsigned,unsigned char **,unsigned char **);
@@ -745,15 +745,22 @@ static unsigned tile_decision(const unsigned char *s,unsigned n,unsigned thresho
     if(n<8) return 0;
     if(!required) return 1;
     unsigned total=(n-8)/32+1;
+    /* Keep Compact candidates for chunks
+     * where repeats are concentrated in a small padding region. */
+    unsigned regions=0;
     for(unsigned i=0;i+8<=n;i+=32){
         unsigned word;
         memcpy(&word,s+i,4);
         unsigned key=(word*2654435761u)>>23;
         unsigned prev=last[key];
-        if(prev && !memcmp(s+prev-1,s+i,8)) hits++;
+        if(prev && !memcmp(s+prev-1,s+i,8)){
+            hits++;
+            regions|=1u<<((i*4)/n);
+        }
         last[key]=(unsigned short)(i+1);
         samples++;
-        if(hits>=required) return 1;
+        if(hits>=required && (regions==7 || regions==11 || regions==13 ||
+                              regions==14 || regions==15)) return 1;
         if(hits+total-samples<required) return 0;
     }
     return 0;

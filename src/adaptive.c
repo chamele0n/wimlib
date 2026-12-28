@@ -16,7 +16,79 @@
 #include "adaptive.h"
 #include "adaptive_policy.h"
 
+/* Integrate queue occupancy over the actual active capacity. A sleeper
+ * can span many samples. Parked ranks contribute neither time nor capacity. */
+struct wait_meter {
+    SRWLOCK lock;
+    LONGLONG last;
+    double time,capacity;
+    unsigned limit,waiting;
+    unsigned char asleep[64];
+};
+static void advance_meter(struct wait_meter *m,LONGLONG now)
+{
+    if(m->last){
+        double dt=(double)(now-m->last);
+        m->time+=dt*m->waiting;
+        m->capacity+=dt*m->limit;
+    }
+    m->last=now;
+}
+static void meter_event(struct wait_meter *m,unsigned rank,int state)
+{
+    LARGE_INTEGER now;
+    AcquireSRWLockExclusive(&m->lock);
+    QueryPerformanceCounter(&now);
+    advance_meter(m,now.QuadPart);
+    if(state<0){
+        m->limit=rank>64?64:rank;
+        m->waiting=0;
+        for(unsigned i=0;i<m->limit;i++) m->waiting+=m->asleep[i];
+    }else if(rank<64 && state!=m->asleep[rank]){
+        m->asleep[rank]=(unsigned char)state;
+        if(rank<m->limit){
+            if(state) m->waiting++; else m->waiting--;
+        }
+    }
+    ReleaseSRWLockExclusive(&m->lock);
+}
+static double meter_sample(struct wait_meter *m)
+{
+    LARGE_INTEGER now;
+    AcquireSRWLockExclusive(&m->lock);
+    QueryPerformanceCounter(&now);
+    advance_meter(m,now.QuadPart);
+    double result=m->capacity?100*m->time/m->capacity:0;
+    m->time=m->capacity=0;
+    ReleaseSRWLockExclusive(&m->lock);
+    return result;
+}
+static ULONGLONG ticks(FILETIME f)
+{
+    return ((ULONGLONG)f.dwHighDateTime<<32)|f.dwLowDateTime;
+}
+static int cpu_baseline(void)
+{
+    FILETIME idle,kernel,user;
+    if(!GetSystemTimes(&idle,&kernel,&user)) return -1;
+    ULONGLONG old_idle=ticks(idle),old_total=ticks(kernel)+ticks(user);
+    double total=0;
+    int count=0;
+    for(int i=0;i<3;i++){
+        Sleep(50);
+        if(!GetSystemTimes(&idle,&kernel,&user)) break;
+        ULONGLONG all=ticks(kernel)+ticks(user),sleep=ticks(idle);
+        if(all>old_total && sleep>=old_idle && sleep-old_idle<=all-old_total){
+            total+=100.0*(1.0-(double)(sleep-old_idle)/(all-old_total));
+            count++;
+        }
+        old_idle=sleep;old_total=all;
+    }
+    return count?(int)(total/count+0.5):-1;
+}
+
 struct tuning {
+    struct wait_meter meter[3];
     SRWLOCK lock;
     HANDLE stop, thread;
     struct controller c;
@@ -31,6 +103,10 @@ struct tuning {
 };
 static _Thread_local struct tuning *current;
 static volatile LONG sequence;
+void tune_wait(struct tuning *t,enum tune_metric kind,unsigned rank,int state)
+{
+    if(t) meter_event(&t->meter[kind],rank,state);
+}
 void tune_record(struct tuning *t,enum tune_metric kind,unsigned long long ns)
 {
     if(t) InterlockedAdd64(&t->timings[kind],(LONG64)ns);
@@ -324,6 +400,7 @@ static DWORD WINAPI monitor(void *arg)
     }
     fwprintf(stderr,L"[adaptive] device=%hs adapter=%ls dxgi=%d pdh=%d\n",
              t->name,s.token[0]?s.token:L"unknown",s.adapter!=NULL,s.query!=NULL);
+    for(int i=0;i<3;i++) (void)meter_sample(&t->meter[i]);
     ULONGLONG last=GetTickCount64();
     LONG64 bytes=InterlockedCompareExchange64(&t->bytes,0,0);
     while(WaitForSingleObject(t->stop,1000)==WAIT_TIMEOUT){
@@ -390,20 +467,22 @@ static DWORD WINAPI monitor(void *arg)
             use[i]=100.0*InterlockedExchange64(&t->timings[i],0)/span;
         struct sample sample={{x[CPU],x[GPU],ram,vram},x[AVAILABLE],free_video,
             x[PAGEOUT],x[COMMIT],rate,InterlockedExchange(&t->failure,0),
-            use[FEED_IDLE]/t->c.now.lanes,use[PARSER_IDLE]/t->c.now.workers,
-            use[ORDER_WAIT],use[TRANSFER]/t->c.now.lanes,use[DECODE_TIME]};
+            meter_sample(&t->meter[FEED_IDLE]),meter_sample(&t->meter[PARSER_IDLE]),
+            meter_sample(&t->meter[ORDER_WAIT]),use[TRANSFER]/t->c.now.lanes,use[DECODE_TIME]};
         struct knobs before=t->c.now;
         const char *why=control_step(&t->c,&sample);
         struct knobs p=t->c.now;
         if(memcmp(&before,&p,sizeof(p))) publish(t);
-        fwprintf(stderr,L"[adaptive] tick=%d action=%hs MiBps=%.2f cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f availableMiB=%.1f commitPct=%.2f pagesOut=%.2f pageReads=%.2f dedicatedMiB=%.1f sharedMiB=%.1f budgetMiB=%.1f processVideoMiB=%.1f privateMiB=%.1f processorQueue=%.1f peakCore=%.1f diskReadSec=%.6f diskWriteSec=%.6f diskQueue=%.2f previous=%d workers=%d lanes=%d pool=%d batch=%d decode=%d pipeline=%ld gpuSource=%hs memorySource=%hs cpuAction=%hs gpuAction=%hs decodeAction=%hs memoryAction=%hs interval=%d baseline=%d workerCost=%.3f feedIdle=%.2f parserIdle=%.2f outputWait=%.2f transferPct=%.2f decodeBusy=%.2f\n",
+        fwprintf(stderr,L"[adaptive] tick=%d action=%hs MiBps=%.2f cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f availableMiB=%.1f commitPct=%.2f pagesOut=%.2f pageReads=%.2f dedicatedMiB=%.1f sharedMiB=%.1f budgetMiB=%.1f processVideoMiB=%.1f privateMiB=%.1f processorQueue=%.1f peakCore=%.1f diskReadSec=%.6f diskWriteSec=%.6f diskQueue=%.2f previous=%d workers=%d lanes=%d pool=%d batch=%d decode=%d pipeline=%ld gpuSource=%hs memorySource=%hs cpuAction=%hs gpuAction=%hs decodeAction=%hs memoryAction=%hs interval=%d baseline=%d workerCost=%.3f feedIdle=%.2f parserIdle=%.2f outputWait=%.2f transferPct=%.2f decodeBusy=%.2f priorBatch=%d settling=%d trial=%d history=%d warmRequest=%d\n",
             t->c.seconds,why,rate,x[CPU],x[GPU],ram,vram,x[AVAILABLE],x[COMMIT],
             x[PAGEOUT],x[READS],x[DEDICATED],x[SHARED],budget,used,x[PRIVATE_BYTES],
             x[READY],x[UTILITY],x[READ_LATENCY],x[WRITE_LATENCY],x[DISK_QUEUE],
             before.workers,p.workers,p.lanes,p.pool,p.batch,p.decode,t->pipeline,source,mem_source,
             t->c.axis[0].reason,t->c.axis[1].reason,t->c.axis[2].reason,t->c.axis[3].reason,
             period(&t->c),t->c.cfg.baseline,t->c.cost,sample.feed_idle,sample.parser_idle,
-            sample.output_wait,sample.transfer,sample.decoding);
+            sample.output_wait,sample.transfer,sample.decoding,before.batch,t->c.settle,
+            t->c.axis[0].trial || t->c.axis[1].trial || t->c.axis[2].trial || t->c.axis[3].trial,
+            t->c.history,t->c.cfg.warm);
     }
     nv_close(&nv);
     if(s.query) PdhCloseQuery(s.query);
@@ -429,7 +508,7 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
     l.aggression=SET(AGGRESSION,100,25,150);
     l.steady=SET(STEADY,15,2,120);
     l.mem_cool=SET(MEM_COOLDOWN,15,1,120);
-    l.baseline=SET(BASELINE,-1,0,100);
+    l.baseline=workers>1?cpu_baseline():-1;
     l.warm_batch=SET(WARM_BATCH,0,0,2048);
     l.high[0]=SET(MAX_CPU,85,10,100);
     l.high[1]=SET(MAX_GPU,90,10,100);
@@ -454,6 +533,7 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
        ms.ullAvailPhys/1048576 < (unsigned)l.reserve_ram)
         l.warm=l.warm_batch=0;
     begin_control(&t->c,l);
+    tune_wait(t,ORDER_WAIT,1,-1);
     t->identified=wgpu_adapter(gpu,&t->luid,t->name,sizeof(t->name));
     publish(t);
     t->stop=CreateEventW(NULL,TRUE,FALSE,NULL);

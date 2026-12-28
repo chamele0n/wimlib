@@ -22,6 +22,21 @@ int main(void)
     v[0].FmtValue.doubleValue=1048576;
     if(counter_items(DEDICATED,token,v,1,&matches)!=1 || matches!=1) return 2;
     if(counter_items(GPU,token,v,1,&matches)!=-1) return 3;
-    puts("PDH instance tests passed.");
+    struct wait_meter m={0};
+    meter_event(&m,2,-1);
+    meter_event(&m,1,1);
+    (void)meter_sample(&m);
+    Sleep(2);
+    if(meter_sample(&m)!=50) return 4;
+    meter_event(&m,1,-1);
+    (void)meter_sample(&m);
+    Sleep(2);
+    if(meter_sample(&m)!=0) return 5;
+    meter_event(&m,1,0);
+    meter_event(&m,0,1);
+    (void)meter_sample(&m);
+    Sleep(2);
+    if(meter_sample(&m)!=100) return 6;
+    puts("PDH instances and active wait accounting passed.");
     return 0;
 }

@@ -14,8 +14,8 @@ int main(void)
         s.value[0]=i<2?5:i<4?30:50;
         s.rate=100+50*(i/2);
         control_step(&c,&s);
-        if(i==1) CHECK(c.now.workers==12);
-        if(i==3) CHECK(c.now.workers==18);
+        if(i==1) CHECK(c.now.workers==12 && c.now.batch==96);
+        if(i==3) CHECK(c.now.workers==18 && c.now.batch==128);
     }
     CHECK(c.now.workers==20 && c.cost>0);
     s.value[0]=95;
@@ -40,25 +40,35 @@ int main(void)
     CHECK(c.now.pool==80);
     begin_control(&c,l);
     s.value[0]=5;
-    for(int i=0;i<4;i++) control_step(&c,&s);
+    CHECK(c.now.batch==64);
+    c.seconds=11;
+    c.axis[DISPATCH].due=100;
+    for(int i=0;i<5;i++) control_step(&c,&s);
+    CHECK(c.axis[WORKERS].trial && c.now.workers==8);
+    s.rate=20;
+    for(int i=0;i<6;i++) control_step(&c,&s);
+    CHECK(c.now.workers==8 && c.axis[WORKERS].losses==1);
+    for(int i=0;i<5;i++) control_step(&c,&s);
     CHECK(c.now.workers==4 && !strcmp(c.axis[WORKERS].reason,"rollback"));
-    control_step(&c,&s);
-    CHECK(c.now.batch==48 && c.axis[WORKERS].cool==9);
-    control_step(&c,&s);control_step(&c,&s);
-    CHECK(c.now.batch==32 && c.axis[WORKERS].cool==7);
+    c.axis[DISPATCH].due=0;
+    s.rate=100;
+    for(int i=0;i<6;i++) control_step(&c,&s);
+    CHECK(c.now.batch==96 && c.axis[WORKERS].cool==4);
+    for(int i=0;i<6;i++) control_step(&c,&s);
+    CHECK(c.now.batch==64 && !strcmp(c.axis[DISPATCH].reason,"inconclusive"));
     begin_control(&c,l);
     s.feed_idle=95;
     for(int i=0;i<90;i++){
         control_step(&c,&s);
         CHECK(period(&c)==(i<9?2:i<69?10:15));
     }
-    CHECK(c.now.workers==4 && c.now.batch==32);
+    CHECK(c.now.workers==4 && c.now.batch==64);
     l.warm=20;l.baseline=76;
     begin_control(&c,l);CHECK(c.now.workers==4);
-    l.baseline=15;begin_control(&c,l);CHECK(c.now.workers==15);
+    l.baseline=15;begin_control(&c,l);CHECK(c.now.workers==18);
     s.feed_idle=0;s.value[0]=88;s.value[1]=12;
     for(int i=0;i<3;i++) control_step(&c,&s);
-    CHECK(c.now.workers==13 && c.now.decode==4);
+    CHECK(c.now.workers==16 && c.now.decode==4);
     for(int i=0;i<10000;i++){
         s.value[0]=(i*7)%101;s.value[1]=(i*17)%101;
         s.value[2]=i%43<4?78:50;s.value[3]=i%97<2?96:55;

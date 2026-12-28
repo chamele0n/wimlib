@@ -27,7 +27,7 @@ if($auto){
         if($name -ne $auto.Device){$choices+=@(Measure-GpuChoice $name 'OpenCL')}
     }
 }
-if(Test-Path "$PSScriptRoot\wimlib-1.14.5-gpu-v7.2-windows-x86_64-bin\wim-gpu-v7.2.dll"){
+if(Test-Path "$PSScriptRoot\wimlib-1.14.5-gpu-v7.3-windows-x86_64-bin\wim-gpu-v7.3.dll"){
     $choices+=@(Measure-GpuChoice 'Auto' 'CUDA')
 }
 if(!$choices.Count){throw 'No fully accelerated, verified GPU configuration. Use the CPU baseline.'}

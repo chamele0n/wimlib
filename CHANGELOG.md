@@ -6,6 +6,37 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## V7.3 — Experimental Windows preview
+
+- Start cold GPU dispatch at 64 chunks within the configured work and
+  batch limits. The worker and dispatch controllers can ramp together
+  during startup. Sustained pressure checks remain active every second.
+- Measure baseline CPU from three short native samples for multi-worker
+  pipelines. Account for ongoing waits across sampling boundaries, with
+  parked workers excluded from idle time and active capacity.
+- After startup, isolate probes, skip one settling sample, and compare
+  five-sample medians. Require two losing windows for a 60-second retry
+  restriction on a rejected worker or batch target. Inconclusive results
+  restore the incumbent without that restriction.
+- Keep up to eight verified worker and batch combinations per profile.
+  Warm runs with headroom start at 90% of the preferred worker count.
+  Added warmRequest, history, trial, settling and priorBatch telemetry.
+- Require repeats in at least three quarters of a chunk for automatic
+  Tile selection. This experimental rule only affects the Adaptive layout.
+- Added optional Test-RealWim -PublishCounters and separate registration
+  and removal through WimPerfMon.ps1. No automatic registration.
+- Local policy, wait accounting, queue, host validation, monitor, reporting
+  and mocked launch tests passed. Full CLANG64 build, live counter
+  publication and GPU benchmark validation remain outstanding.
+
+## V7.2 — Windows OpenCL measurements
+
+On the patched Server 2019 image, 20 workers and Short Compact took
+64.858, 58.453 and 58.492 s with fixed batches of 32, 64 and 128 respectively
+(one run each). Fixed 18 workers at 64 had a median of 60.078 s. Three
+cache-enabled Balanced runs had a median of 61.266 s. All of those exports
+verified with a 27.57 MiB gap to CPU. PDH GPU telemetry was observed.
+
 ## V7.2 — Experimental Windows preview
 
 - Added predictive CPU worker scaling using baseline load, observed cost

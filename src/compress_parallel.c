@@ -40,6 +40,7 @@
 
 #include "adaptive.h"
 struct message_queue {
+    struct tuning *tuner;
     unsigned limit;
 	struct list_head list;
 	struct mutex lock;
@@ -50,7 +51,6 @@ struct message_queue {
 
 struct compressor_thread_data {
     unsigned rank;
-    struct tuning *tuner;
 	struct thread thread;
     unsigned long long idle, busy, jobs;
     bool profile;
@@ -182,7 +182,11 @@ message_queue_get(struct message_queue *q,unsigned rank,struct lane *lane)
 #else
         (void)lane;
 #endif
+        struct tuning *meter=q->tuner;
+        tune_wait(meter,lane?FEED_IDLE:PARSER_IDLE,rank,1);
         condvar_wait(&q->msg_avail_cond, &q->lock);
+        tune_wait(meter,lane?FEED_IDLE:PARSER_IDLE,rank,0);
+        (void)meter;
     }
 	if (!q->terminating) {
 		msg = list_entry(q->list.next, struct message, list);
@@ -313,7 +317,6 @@ static void *dispatch_proc(void *arg)
         if(lane->profile) {
             u64 wait=wgpu_now()-t;
             lane->idle+=wait;
-            tune_record(lane->tuner,FEED_IDLE,wait);
         }
         unsigned count=0, refs=0;
         for(struct message *m=first;m;m=m->batch_next){
@@ -364,7 +367,6 @@ compressor_thread_proc(void *arg)
         if(params->profile){
             u64 now=wgpu_now();
             params->idle+=now-t;
-            tune_record(params->tuner,PARSER_IDLE,now-t);
             t=now;
         }
         compress_chunks(msg, params->compressor);
@@ -462,10 +464,13 @@ submit_compression_msg(struct parallel_chunk_compressor *ctx)
 	ctx->next_submit_msg = NULL;
 }
 
-static void set_limit(struct message_queue *q,unsigned limit)
+static void set_limit(struct message_queue *q,unsigned limit,struct tuning *t,enum tune_metric kind)
 {
     mutex_lock(&q->lock);
     q->limit=limit;
+    q->tuner=t;
+    tune_wait(t,kind,limit,-1);
+    (void)kind;
     condvar_broadcast(&q->msg_avail_cond);
     mutex_unlock(&q->lock);
 }
@@ -475,8 +480,8 @@ static void apply_control(struct parallel_chunk_compressor *ctx)
     if(!ctx->tuner) return;
     struct tune_state *s=&ctx->target;
     if(tune_snapshot(ctx->tuner,s)){
-        set_limit(&ctx->chunks_to_compress_queue,s->workers);
-        set_limit(&ctx->gpu_queue,s->lanes);
+        set_limit(&ctx->chunks_to_compress_queue,s->workers,ctx->tuner,PARSER_IDLE);
+        set_limit(&ctx->gpu_queue,s->lanes,ctx->tuner,FEED_IDLE);
         unsigned batch=max(s->batch,ctx->work);
         if(ctx->pending_chunks>=batch) flush_batch(ctx);
         ctx->batch=batch;
@@ -570,16 +575,17 @@ parallel_chunk_compressor_get_compression_result(struct chunk_compressor *_ctx,
          * before waiting for its first message, including end of input. */
         if(ctx->head==msg) flush_batch(ctx);
         if(!msg->complete){
+            tune_wait(ctx->tuner,ORDER_WAIT,0,1);
             u64 start=ctx->profile ? wgpu_now() : 0;
             do {
                 struct message *done=message_queue_get(&ctx->compressed_chunks_queue,0,NULL);
                 done->complete=true;
                 if(done!=msg) ctx->reordered++;
             } while(!msg->complete);
+            tune_wait(ctx->tuner,ORDER_WAIT,0,0);
             if(ctx->profile){
                 u64 delta=wgpu_now()-start;
                 ctx->output_wait+=delta;
-                tune_record(ctx->tuner,ORDER_WAIT,delta);
             }
         }
 
@@ -813,7 +819,6 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
     /* No jobs have been submitted yet. The first queue handoff publishes
      * these pointers. Stop the sampler only after joining all workers. */
     for(i=0;i<ctx->started_lanes;i++) ctx->lanes[i].tuner=ctx->tuner;
-    for(i=0;i<ctx->num_started_threads;i++) ctx->thread_data[i].tuner=ctx->tuner;
 #endif
 
 	if(ctx->profile) ctx->started=wgpu_now();

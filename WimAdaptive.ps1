@@ -46,7 +46,7 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
         try {
             $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
                 Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
-            $key="V7.2|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
+            $key="V7.3|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
         } catch {Write-Verbose "Profile cache disabled. $($_.Exception.Message)"}
     }
     [pscustomobject]@{Enabled=$enabled;Profile=$mode;Ceiling=$threads;Vars=$vars;CacheKey=$key;Quality=$q;Layout=$fmt}
@@ -55,17 +55,7 @@ function Set-WimPolicy($EnvMap,$Policy,[string]$Variant,[int]$Ceiling){
     foreach($k in $Policy.Vars.Keys){$EnvMap["WIMLIB_GPU_$k"]=[string]$Policy.Vars[$k]}
     $EnvMap['WIMLIB_GPU_MAX_THREADS']="$Ceiling"
     $EnvMap['WIMLIB_GPU_MIN_THREADS']=[string][math]::Min($Ceiling,[int]$Policy.Vars.MIN_THREADS)
-    if($Policy.Enabled){
-        # Read the OS rolling CPU sample before launching this child. If
-        # unavailable the controller will learn from its own deltas.
-        $EnvMap['WIMLIB_GPU_BASELINE']='-1'
-        try{
-            $base=Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -OperationTimeoutSec 2 -ErrorAction Stop
-            if($null -ne $base -and $null -ne $base.PercentProcessorTime){
-                $EnvMap['WIMLIB_GPU_BASELINE']=[string][int]$base.PercentProcessorTime
-            }
-        }catch{Write-Verbose 'CPU baseline unavailable. Starting at the minimum.'}
-    }
+    # Native preflight measures system CPU directly before work starts.
     if(!$Policy.CacheKey){return}
     $controls=($Policy.Vars.Keys | Sort-Object | ForEach-Object {"$_=$($Policy.Vars[$_])"}) -join ','
     $identity="$($Policy.CacheKey)|$Variant|$Ceiling|$controls"
@@ -88,7 +78,7 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
     $sequence=0
     $rows=@(foreach($line in ($Text -split '\r?\n')){
         if(!$line.StartsWith('[adaptive] tick=')){continue}
-        $r=[ordered]@{Run=$Label;Pipeline=0;Main=$false;gpuSource='unknown';batch=0;previous=0}
+        $r=[ordered]@{Run=$Label;Pipeline=0;Main=$false;trial=0;settling=0;priorBatch=0;gpuSource='unknown';batch=0;previous=0}
         foreach($m in [regex]::Matches($line,'(\w+)=([^\s]+)')){$r[$m.Groups[1].Value]=$m.Groups[2].Value}
         if($r.tick -eq '1'){$sequence++}
         if(!$r.Pipeline){$r.Pipeline=$sequence}
@@ -117,19 +107,45 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
     Write-Host ("Adaptive {0} | main {1}/{2} samples | {3:N1} MiB/s mean | GPU {4} ({5}) | final workers {6}, lanes {7}, decode {8}, batch {9}" -f $Label,$main.Count,$rows.Count,$p.MeanMiBps,$p.GPU,$p.Sources,$p.Workers,$p.Lanes,$p.Decode,$p.Batch)
     if(!$p.GpuSamples){Write-Warning 'No valid GPU reading. Inspect [adaptive] counter and nvml lines in the export log.'}
     if(!$Cache -or !$Verified){return}
-    $valid=@($main | Where-Object { [double]$_.MiBps -gt 0 -and $_.action -in 'stable','hold','accepted' -and $_.previous -eq $_.workers })
+    $valid=@($main | Where-Object {
+        [double]$_.MiBps -gt 0 -and $_.action -in 'stable','hold','accepted' -and
+        $_.previous -eq $_.workers -and [int]$_.settling -eq 0 -and [int]$_.trial -eq 0 -and
+        ([int]$_.priorBatch -eq 0 -or $_.priorBatch -eq $_.batch)
+    })
     if($valid.Count -lt 8){return}
     try{
-        $best=$valid | Group-Object workers,batch | Where-Object Count -ge 3 | ForEach-Object {
+        $candidates=@($valid | Group-Object workers,batch | Where-Object Count -ge 5 | ForEach-Object {
             $rates=@($_.Group | ForEach-Object {[double]$_.MiBps} | Sort-Object)
             $mid=[int][math]::Floor($rates.Count/2)
             [pscustomobject]@{Workers=[int]$_.Group[0].workers;Batch=[int]$_.Group[0].batch
-                Rate=($rates[$mid]+$rates[($rates.Count-1-$mid)])/2}
-        } | Sort-Object Rate -Descending | Select-Object -First 1
-        if($best){
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Cache.File))
-            [pscustomobject]@{Key=$Cache.Key;Workers=$best.Workers;Batch=$best.Batch;MiBps=$best.Rate} |
-                ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath $Cache.File
+                Rate=($rates[$mid]+$rates[($rates.Count-1-$mid)])/2;Samples=$rates.Count}
+        })
+        if(!$candidates.Count){return}
+        $history=@{}
+        $incumbent=$null
+        if(Test-Path -LiteralPath $Cache.File){
+            try{
+                $saved=Get-Content -LiteralPath $Cache.File -Raw | ConvertFrom-Json -ErrorAction Stop
+                if($saved.Key -eq $Cache.Key -and (Get-Item -LiteralPath $Cache.File).LastWriteTimeUtc -gt [datetime]::UtcNow.AddDays(-30)){
+                    $incumbent="$($saved.Workers)-$($saved.Batch)"
+                    foreach($h in $saved.Pairs){$history["$($h.Workers)-$($h.Batch)"]=$h}
+                }
+            }catch{Write-Verbose 'Discarding incompatible history.'}
         }
+        foreach($candidate in $candidates){
+            $k="$($candidate.Workers)-$($candidate.Batch)"
+            if($history.ContainsKey($k)){
+                $candidate.Rate=0.5*($candidate.Rate+[double]$history[$k].Rate)
+            }
+            $history[$k]=$candidate
+        }
+        $pairs=@($history.Values | Sort-Object Rate -Descending | Select-Object -First 8)
+        $best=$pairs[0]
+        if($incumbent -and $history.ContainsKey($incumbent) -and $best.Rate -le 1.03*$history[$incumbent].Rate){
+            $best=$history[$incumbent]
+        }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Cache.File))
+        [pscustomobject]@{Key=$Cache.Key;Workers=$best.Workers;Batch=$best.Batch;MiBps=$best.Rate;Pairs=$pairs} |
+            ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $Cache.File
     }catch{Write-Warning "Tuning cache skipped. $($_.Exception.Message)"}
 }
