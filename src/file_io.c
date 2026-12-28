@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <unistd.h>
 
+#include "gpu_io.h"
 #include "wimlib/error.h"
 #include "wimlib/file_io.h"
 #include "wimlib/util.h"
@@ -51,7 +52,9 @@ int
 full_read(struct filedes *fd, void *buf, size_t count)
 {
 	while (count) {
+        unsigned long long tick=wgpu_io_start();
 		ssize_t ret = read(fd->fd, buf, count);
+        wgpu_io_stop(0,tick);
 		if (unlikely(ret <= 0)) {
 			if (ret == 0) {
 				errno = EINVAL;
@@ -117,7 +120,9 @@ full_pread(struct filedes *fd, void *buf, size_t count, off_t offset)
 		goto is_pipe;
 
 	while (count) {
+        unsigned long long tick=wgpu_io_start();
 		ssize_t ret = pread(fd->fd, buf, count, offset);
+        wgpu_io_stop(0,tick);
 		if (unlikely(ret <= 0)) {
 			if (ret == 0) {
 				errno = EINVAL;
@@ -153,7 +158,9 @@ int
 full_write(struct filedes *fd, const void *buf, size_t count)
 {
 	while (count) {
+        unsigned long long tick=wgpu_io_start();
 		ssize_t ret = write(fd->fd, buf, count);
+        wgpu_io_stop(1,tick);
 		if (unlikely(ret < 0)) {
 			if (errno == EINTR)
 				continue;
@@ -179,7 +186,9 @@ int
 full_pwrite(struct filedes *fd, const void *buf, size_t count, off_t offset)
 {
 	while (count) {
+        unsigned long long tick=wgpu_io_start();
 		ssize_t ret = pwrite(fd->fd, buf, count, offset);
+        wgpu_io_stop(1,tick);
 		if (unlikely(ret < 0)) {
 			if (errno == EINTR)
 				continue;

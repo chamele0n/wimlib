@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include "gpu_io.h"
 #include "wimlib/alloca.h"
 #include "wimlib/assert.h"
 #include "wimlib/blob_table.h"
@@ -700,7 +701,9 @@ write_blob_begin_read(struct blob_descriptor *blob, void *_ctx)
 
 		struct blob_descriptor *new_blob;
 
-		ret = hash_unhashed_blob(blob, ctx->blob_table, &new_blob);
+		unsigned long long dedup_tick=wgpu_io_start();
+        ret = hash_unhashed_blob(blob, ctx->blob_table, &new_blob);
+        wgpu_io_stop(4,dedup_tick);
 		if (ret)
 			return ret;
 		if (new_blob != blob) {
@@ -1481,6 +1484,7 @@ write_blob_list(struct list_head *blob_list,
 {
 	int ret;
 	struct write_blobs_ctx ctx;
+    bool io_started=false;
 	struct list_head raw_copy_blobs;
 	u64 num_nonraw_bytes;
 
@@ -1612,7 +1616,9 @@ write_blob_list(struct list_head *blob_list,
 		.ctx		= &ctx,
 	};
 
-	ret = read_blob_list(blob_list,
+    wgpu_io_begin();
+    io_started=true;
+    ret = read_blob_list(blob_list,
 			     offsetof(struct blob_descriptor, write_blobs_list),
 			     &cbs,
 			     BLOB_LIST_ALREADY_SORTED |
@@ -1651,6 +1657,7 @@ write_blob_list(struct list_head *blob_list,
 	}
 
 out_destroy_context:
+    if(io_started) wgpu_io_end();
 	FREE(ctx.chunk_csizes);
 	if (ctx.compressor)
 		ctx.compressor->destroy(ctx.compressor);

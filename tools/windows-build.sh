@@ -15,10 +15,10 @@ DESTDIR=
 EXTRA_CONFIGURE_ARGS=
 INCLUDE_DOCS=false
 INSTALL_PREREQUISITES=false
-MAKE="make -j$(getconf _NPROCESSORS_ONLN)"
+MAKE="make -j4"
 MSYSTEM=${MSYSTEM:-}
 SKIP_CONFIGURE=false
-VERSION=$(tools/get-version-number.sh)
+VERSION=1.14.5-gpu-v7.2
 ZIP=false
 ZIPFILE=
 
@@ -191,7 +191,8 @@ install_prerequisites()
 bootstrap_repository()
 {
 	echo "Bootstrapping the wimlib repository..."
-	./bootstrap
+	# An extracted update can have older timestamps than generated files.
+	autoreconf -fi
 }
 
 configure_wimlib()
@@ -245,6 +246,10 @@ list_imagex_commands()
 install_binaries()
 {
 	echo "Installing binaries..."
+	if ! compgen -G '.libs/libwim*.dll' >/dev/null; then
+		echo "ERROR: libwim DLL missing. Check earlier libtool warnings for a static-only build." >&2
+		exit 1
+	fi
 	cp .libs/*.{dll,exe} "$DESTDIR"
 	strip "$DESTDIR"/*.{dll,exe}
 }
@@ -319,8 +324,10 @@ mkdir -- "$DESTDIR"
 if $INSTALL_PREREQUISITES; then
 	install_prerequisites
 fi
-if [ ! -e configure ]; then
+if [[ ! -e configure || ! -e Makefile.in || Makefile.am -nt Makefile.in ]] ||
+   grep -q -- '-ldxguid' Makefile.in; then
 	bootstrap_repository
+	SKIP_CONFIGURE=false
 fi
 if [ ! -e config.log ] || ! $SKIP_CONFIGURE; then
 	configure_wimlib

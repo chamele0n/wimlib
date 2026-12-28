@@ -30,6 +30,7 @@
 #include "wimlib_tchar.h"
 
 #include <ctype.h>
+#include <wchar.h>
 #include <errno.h>
 
 #include <inttypes.h>
@@ -4601,7 +4602,13 @@ main(int argc, tchar **argv)
 	int init_flags = 0;
 	int cmd;
 
-	imagex_info_file = stdout;
+	#ifdef _WIN32
+    if(argc==4 && !wcscmp(argv[1],L"gpu-memory")){
+        extern int wimlib_gpu_memory_test(const wchar_t *, unsigned);
+        return wimlib_gpu_memory_test(argv[2],(unsigned)wcstoul(argv[3],NULL,10));
+    }
+#endif
+    imagex_info_file = stdout;
 	invocation_name = tbasename(argv[0]);
 
 	{

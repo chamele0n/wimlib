@@ -1,4 +1,11 @@
-# Introduction
+# wimlib GPU fork for Windows
+
+Experimental V7.2 source based on wimlib 1.14.5. See the
+[Windows build and benchmark guide](GPU-START-HERE.md) and
+[fork changelog](CHANGELOG.md). GPU acceleration is opt-in for
+32 KiB LZX compression. Standard CPU operation remains the default.
+
+# Upstream introduction
 
 This is wimlib version 1.14.5 (January 2026).  wimlib is a C library for
 creating, modifying, extracting, and mounting files in the Windows Imaging

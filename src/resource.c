@@ -28,7 +28,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <stdlib.h>
 
+#include "gpu_io.h"
+#include "adaptive.h"
 #include "wimlib/alloca.h"
 #include "wimlib/assert.h"
 #include "wimlib/bitops.h"
@@ -83,13 +86,46 @@ struct data_range {
 	u64 size;
 };
 
+#ifdef _WIN32
+/* V7 opt-in decoder for complete, independent 32 KiB LZX chunks.
+ * Keep I/O, callbacks, hashing, and error propagation on the caller. */
+struct decode_batch {
+	struct wimlib_decompressor *decoder[8];
+	unsigned count, capacity;
+	int error[8];
+	u32 offsets[17];
+	u8 compressed[16 * 32768];
+	u8 decoded[16 * 32768];
+};
+
+static void
+decode_lane(void *arg, unsigned lane)
+{
+	struct decode_batch *b = arg;
+	b->error[lane] = 0;
+	for (unsigned i = lane; i < 16; i += b->count) {
+		u32 len = b->offsets[i+1] - b->offsets[i];
+		const u8 *src = b->compressed + b->offsets[i];
+		u8 *dst = b->decoded + i * 32768;
+		if (len == 32768)
+			memcpy(dst, src, len);
+		else if (wimlib_decompress(src, len, dst, 32768, b->decoder[lane])) {
+			b->error[lane] = WIMLIB_ERR_DECOMPRESSION;
+			return;
+		}
+	}
+}
+#endif
+
 static int
 decompress_chunk(const void *cbuf, u32 chunk_csize, u8 *ubuf, u32 chunk_usize,
 		 struct wimlib_decompressor *decompressor, bool recover_data)
 {
-	int res = wimlib_decompress(cbuf, chunk_csize, ubuf, chunk_usize,
+	unsigned long long tick=wgpu_io_start();
+    int res = wimlib_decompress(cbuf, chunk_csize, ubuf, chunk_usize,
 				    decompressor);
-	if (likely(res == 0))
+	wgpu_io_stop(2,tick);
+    if (likely(res == 0))
 		return 0;
 
 	if (recover_data) {
@@ -156,6 +192,9 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	bool ubuf_malloced = false;
 	bool cbuf_malloced = false;
 	struct wimlib_decompressor *decompressor = NULL;
+#ifdef _WIN32
+	struct decode_batch *batch = NULL;
+#endif
 
 	/* Sanity checks  */
 	wimlib_assert(num_ranges != 0);
@@ -402,7 +441,73 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	u64 cur_range_end = cur_range->offset + cur_range->size;
 
 	/* Read and process each needed chunk.  */
+#ifdef _WIN32
+	if (ctype == WIMLIB_COMPRESSION_TYPE_LZX && chunk_size == 32768 &&
+	    !rdesc->is_pipable && !alt_chunk_table && !recover_data &&
+	    num_ranges == 1 && first_offset == 0 &&
+	    last_offset == rdesc->uncompressed_size - 1 && num_chunks > 16) {
+		const char *parallel = getenv("WIMLIB_GPU_PARALLEL_DECODE");
+		if (parallel && !strcmp(parallel, "1")) {
+			batch = MALLOC(sizeof(*batch));
+			if (batch) {
+				batch->decoder[0] = decompressor;
+				batch->capacity = tune_capacity();
+				for (unsigned k = 1; k < batch->capacity; k++) {
+					if (wimlib_create_decompressor(ctype, chunk_size,
+								       &batch->decoder[k])) {
+						while (--k)
+							wimlib_free_decompressor(batch->decoder[k]);
+						FREE(batch);
+						batch = NULL;
+						break;
+					}
+				}
+			}
+		}
+	}
+#endif
 	for (u64 i = read_start_chunk; i <= last_needed_chunk; i++) {
+#ifdef _WIN32
+		/* Leave at least the final (possibly partial) chunk to the
+		 * original loop. offsets[i+16] must be an actual table entry. */
+		if (batch && last_needed_chunk - i >= 16) {
+			batch->offsets[0] = 0;
+			for (unsigned k = 0; k < 16; k++) {
+				u64 len = chunk_offsets[i+k+1] - chunk_offsets[i+k];
+				if (!len || len > 32768) {
+					ret = WIMLIB_ERR_DECOMPRESSION;
+					goto out_cleanup;
+				}
+				batch->offsets[k+1] = batch->offsets[k] + len;
+			}
+			u32 bytes = batch->offsets[16];
+			if (!wgpu_ahead(in_fd->fd, batch->compressed, bytes, cur_read_offset)) {
+				ret = full_pread(in_fd, batch->compressed, bytes, cur_read_offset);
+				if (ret)
+					goto read_error;
+			}
+			unsigned long long tick = wgpu_io_start();
+			unsigned requested = tune_decoders();
+			batch->count = min(batch->capacity, requested);
+			wgpu_decode_n(decode_lane, batch, batch->count);
+			if (tick) tune_decode_time(wgpu_io_start() - tick);
+			wgpu_io_stop(2, tick);
+			for (unsigned k = 0; k < batch->count; k++) {
+				ret = batch->error[k];
+				if (ret)
+					goto out_cleanup;
+			}
+			for (unsigned k = 0; k < 16; k++) {
+				ret = consume_chunk(cb, batch->decoded + k * 32768, 32768);
+				if (ret)
+					goto out_cleanup;
+			}
+			cur_read_offset += bytes;
+			cur_range_pos += 16 * 32768;
+			i += 15;
+			continue;
+		}
+#endif
 
 		/* Calculate uncompressed size of next chunk.  */
 		u32 chunk_usize;
@@ -470,8 +575,9 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 			else
 				read_buf = cbuf;
 
-			ret = full_pread(in_fd,
-					 read_buf,
+            ret = (!is_pipe_read && wgpu_ahead(in_fd->fd,read_buf,chunk_csize,cur_read_offset)) ? 0 :
+                  full_pread(in_fd,
+                     read_buf,
 					 chunk_csize,
 					 cur_read_offset);
 			if (unlikely(ret))
@@ -535,6 +641,13 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	ret = 0;
 
 out_cleanup:
+#ifdef _WIN32
+	if (batch) {
+		for (unsigned k = 1; k < batch->capacity; k++)
+			wimlib_free_decompressor(batch->decoder[k]);
+		FREE(batch);
+	}
+#endif
 	if (decompressor) {
 		wimlib_free_decompressor(rdesc->wim->decompressor);
 		rdesc->wim->decompressor = decompressor;
@@ -988,7 +1101,9 @@ hasher_begin_blob(struct blob_descriptor *blob, void *_ctx)
 {
 	struct hasher_context *ctx = _ctx;
 
+    unsigned long long hash_tick=wgpu_io_start();
 	sha1_init(&ctx->sha_ctx);
+    wgpu_io_stop(3,hash_tick);
 	blob->corrupted = 0;
 
 	return call_begin_blob(blob, &ctx->cbs);
@@ -1006,7 +1121,9 @@ hasher_continue_blob(const struct blob_descriptor *blob, u64 offset,
 {
 	struct hasher_context *ctx = _ctx;
 
+    unsigned long long hash_tick=wgpu_io_start();
 	sha1_update(&ctx->sha_ctx, chunk, size);
+    wgpu_io_stop(3,hash_tick);
 
 	return call_continue_blob(blob, offset, chunk, size, &ctx->cbs);
 }
@@ -1089,7 +1206,9 @@ hasher_end_blob(struct blob_descriptor *blob, int status, void *_ctx)
 	}
 
 	/* Retrieve the final SHA-1 message digest.  */
+    unsigned long long hash_tick=wgpu_io_start();
 	sha1_final(&ctx->sha_ctx, hash);
+    wgpu_io_stop(3,hash_tick);
 
 	/* Set the SHA-1 message digest of the blob, or compare the calculated
 	 * value with stored value.  */

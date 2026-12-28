@@ -191,3 +191,13 @@ wimlib_free_compressor(struct wimlib_compressor *c)
 		FREE(c);
 	}
 }
+
+#ifdef _WIN32
+#include "lzx_gpu.h"
+struct gpu_search *wgpu_from_compressor(struct wimlib_compressor *c)
+{
+    if (c->ctype != WIMLIB_COMPRESSION_TYPE_LZX || c->max_block_size != 32768)
+        return NULL;
+    return wgpu_from_lzx(c->private);
+}
+#endif

@@ -25,6 +25,8 @@
 #  include "config.h"
 #endif
 
+#include <stdio.h>
+#include <wchar.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +38,9 @@
 #include "wimlib/threads.h"
 #include "wimlib/util.h"
 
+#include "adaptive.h"
 struct message_queue {
+    unsigned limit;
 	struct list_head list;
 	struct mutex lock;
 	struct condvar msg_avail_cond;
@@ -45,20 +49,41 @@ struct message_queue {
 };
 
 struct compressor_thread_data {
+    unsigned rank;
+    struct tuning *tuner;
 	struct thread thread;
+    unsigned long long idle, busy, jobs;
+    bool profile;
 	struct message_queue *chunks_to_compress_queue;
 	struct message_queue *compressed_chunks_queue;
 	struct wimlib_compressor *compressor;
 };
 
-#define MAX_CHUNKS_PER_MSG 16
+#include "lzx_gpu.h"
+#ifdef _WIN32
+#include "wimlib.h"
+#include "wimlib/lzx_common.h"
+#endif
+struct lane {
+    unsigned rank;
+    struct tuning *tuner;
+    int suspended;
+    struct thread thread;
+    struct message_queue *incoming, *ready;
+    struct gpu_search *gpu;
+    unsigned pending;
+    bool profile;
+    unsigned long long idle, held;
+};
 
 struct message {
-	u8 *uncompressed_chunks[MAX_CHUNKS_PER_MSG];
-	u8 *compressed_chunks[MAX_CHUNKS_PER_MSG];
-	u32 uncompressed_chunk_sizes[MAX_CHUNKS_PER_MSG];
-	u32 compressed_chunk_sizes[MAX_CHUNKS_PER_MSG];
-	size_t num_filled_chunks;
+    u8 **uncompressed_chunks, **compressed_chunks;
+    u32 *uncompressed_chunk_sizes, *compressed_chunk_sizes;
+    struct message *batch_next;
+    struct lane *owner;
+    unsigned start;
+    bool accelerated;
+    size_t num_filled_chunks;
 	size_t num_alloc_chunks;
 	struct list_head list;
 	bool complete;
@@ -67,8 +92,18 @@ struct message {
 
 struct parallel_chunk_compressor {
 	struct chunk_compressor base;
+    struct tuning *tuner;
+    struct tune_state target;
+    struct list_head retired;
+    unsigned live, work;
 
-	struct message_queue chunks_to_compress_queue;
+	struct message_queue gpu_queue;
+    struct lane lanes[WGPU_MAX_SLOTS];
+    unsigned started_lanes, batch, pending_chunks;
+    struct message *head, *tail;
+    bool profile;
+    unsigned long long output_wait, reordered, starved, started;
+    struct message_queue chunks_to_compress_queue;
 	struct message_queue compressed_chunks_queue;
 	struct compressor_thread_data *thread_data;
 	unsigned num_thread_data;
@@ -121,18 +156,34 @@ message_queue_put(struct message_queue *q, struct message *msg)
 {
 	mutex_lock(&q->lock);
 	list_add_tail(&msg->list, &q->list);
-	condvar_signal(&q->msg_avail_cond);
+    if(q->limit) condvar_broadcast(&q->msg_avail_cond);
+    else condvar_signal(&q->msg_avail_cond);
 	mutex_unlock(&q->lock);
 }
 
 static struct message *
-message_queue_get(struct message_queue *q)
+message_queue_get(struct message_queue *q,unsigned rank,struct lane *lane)
 {
 	struct message *msg;
 
 	mutex_lock(&q->lock);
-	while (list_empty(&q->list) && !q->terminating)
-		condvar_wait(&q->msg_avail_cond, &q->lock);
+    while (!q->terminating && (list_empty(&q->list) || (q->limit && rank>=q->limit))) {
+#ifdef _WIN32
+        /* A dispatcher only re-enters here after all borrowers released
+         * its staging area. Release idle buffers outside the queue lock. */
+        if(lane && q->limit && rank>=q->limit && lane->gpu){
+            mutex_unlock(&q->lock);
+            wgpu_destroy(lane->gpu);
+            lane->gpu=NULL;
+            lane->suspended=1;
+            mutex_lock(&q->lock);
+            continue;
+        }
+#else
+        (void)lane;
+#endif
+        condvar_wait(&q->msg_avail_cond, &q->lock);
+    }
 	if (!q->terminating) {
 		msg = list_entry(q->list.next, struct message, list);
 		list_del(&msg->list);
@@ -148,13 +199,21 @@ message_queue_terminate(struct message_queue *q)
 	mutex_lock(&q->lock);
 	q->terminating = true;
 	condvar_broadcast(&q->msg_avail_cond);
+    condvar_broadcast(&q->space_avail_cond);
 	mutex_unlock(&q->lock);
 }
 
 static int
 init_message(struct message *msg, size_t num_chunks, u32 out_chunk_size)
 {
-	msg->num_alloc_chunks = num_chunks;
+	msg->uncompressed_chunks=CALLOC(num_chunks,sizeof(u8 *));
+    msg->compressed_chunks=CALLOC(num_chunks,sizeof(u8 *));
+    msg->uncompressed_chunk_sizes=CALLOC(num_chunks,sizeof(u32));
+    msg->compressed_chunk_sizes=CALLOC(num_chunks,sizeof(u32));
+    if(!msg->uncompressed_chunks || !msg->compressed_chunks ||
+       !msg->uncompressed_chunk_sizes || !msg->compressed_chunk_sizes)
+        return WIMLIB_ERR_NOMEM;
+    msg->num_alloc_chunks = num_chunks;
 	for (size_t i = 0; i < num_chunks; i++) {
 		msg->compressed_chunks[i] = MALLOC(out_chunk_size - 1);
 		msg->uncompressed_chunks[i] = MALLOC(out_chunk_size);
@@ -171,7 +230,11 @@ destroy_message(struct message *msg)
 	for (size_t i = 0; i < msg->num_alloc_chunks; i++) {
 		FREE(msg->compressed_chunks[i]);
 		FREE(msg->uncompressed_chunks[i]);
-	}
+    }
+    FREE(msg->uncompressed_chunks);
+    FREE(msg->compressed_chunks);
+    FREE(msg->uncompressed_chunk_sizes);
+    FREE(msg->compressed_chunk_sizes);
 }
 
 static void
@@ -205,7 +268,14 @@ static void
 compress_chunks(struct message *msg, struct wimlib_compressor *compressor)
 {
 
-	for (size_t i = 0; i < msg->num_filled_chunks; i++) {
+	#ifdef _WIN32
+    struct gpu_search *g = wgpu_from_compressor(compressor);
+    if(msg->owner) wgpu_bind(g,msg->accelerated ? msg->owner->gpu : NULL);
+#endif
+    for (size_t i = 0; i < msg->num_filled_chunks; i++) {
+#ifdef _WIN32
+        if(msg->owner) wgpu_pick(g,0,msg->start+(unsigned)i);
+#endif
 		wimlib_assert(msg->uncompressed_chunk_sizes[i] != 0);
 		msg->compressed_chunk_sizes[i] =
 			wimlib_compress(msg->uncompressed_chunks[i],
@@ -216,15 +286,97 @@ compress_chunks(struct message *msg, struct wimlib_compressor *compressor)
 	}
 }
 
+#ifdef _WIN32
+static unsigned setting(const char *name,unsigned fallback,unsigned limit)
+{
+    const char *v=getenv(name);
+    unsigned long n=v ? strtoul(v,NULL,10) : 0;
+    return n && n<=limit ? (unsigned)n : fallback;
+}
+
+/* Dispatchers share one work queue. Each owns an independent OpenCL
+ * queue and staging area until the last parser releases that batch. */
+static void *dispatch_proc(void *arg)
+{
+    struct lane *lane=arg;
+    struct message_queue *q=lane->incoming;
+    u8 *inputs[WGPU_MAX_BATCH];
+    u32 sizes[WGPU_MAX_BATCH];
+    for(;;){
+        u64 t=lane->profile ? wgpu_now() : 0;
+        struct message *first=message_queue_get(q,lane->rank,lane);
+        if(!first) break;
+        if(lane->suspended){
+            lane->gpu=wgpu_lane();
+            lane->suspended=0;
+        }
+        if(lane->profile) {
+            u64 wait=wgpu_now()-t;
+            lane->idle+=wait;
+            tune_record(lane->tuner,FEED_IDLE,wait);
+        }
+        unsigned count=0, refs=0;
+        for(struct message *m=first;m;m=m->batch_next){
+            m->start=count;
+            ++refs;
+            for(size_t i=0;i<m->num_filled_chunks;i++){
+                inputs[count]=m->uncompressed_chunks[i];
+                sizes[count++]=m->uncompressed_chunk_sizes[i];
+            }
+        }
+        u64 prev_transfer=lane->tuner?wgpu_transfer_ns(lane->gpu):0;
+        wgpu_submit(lane->gpu,0,inputs,sizes,count,lzx_preprocess);
+        bool ready=wgpu_ready(lane->gpu);
+        if(lane->tuner) tune_record(lane->tuner,TRANSFER,wgpu_transfer_ns(lane->gpu)-prev_transfer);
+        mutex_lock(&q->lock);
+        lane->pending=refs;
+        mutex_unlock(&q->lock);
+        for(struct message *m=first;m;){
+            struct message *next=m->batch_next;
+            m->owner=lane;
+            m->accelerated=ready;
+            message_queue_put(lane->ready,m);
+            m=next;
+        }
+        t=lane->profile ? wgpu_now() : 0;
+        mutex_lock(&q->lock);
+        while(lane->pending && !q->terminating)
+            condvar_wait(&q->space_avail_cond,&q->lock);
+        bool stop=q->terminating;
+        mutex_unlock(&q->lock);
+        if(lane->profile) lane->held+=wgpu_now()-t;
+        if(stop) break;
+    }
+    return NULL;
+}
+#endif
+
 static void *
 compressor_thread_proc(void *arg)
 {
 	struct compressor_thread_data *params = arg;
 	struct message *msg;
 
-	while ((msg = message_queue_get(params->chunks_to_compress_queue)) != NULL) {
-		compress_chunks(msg, params->compressor);
-		message_queue_put(params->compressed_chunks_queue, msg);
+	for(;;) {
+        u64 t=params->profile ? wgpu_now() : 0;
+        msg=message_queue_get(params->chunks_to_compress_queue,params->rank,NULL);
+        if(!msg) break;
+        if(params->profile){
+            u64 now=wgpu_now();
+            params->idle+=now-t;
+            tune_record(params->tuner,PARSER_IDLE,now-t);
+            t=now;
+        }
+        compress_chunks(msg, params->compressor);
+        if(params->profile) params->busy+=wgpu_now()-t;
+        params->jobs++;
+        if(msg->owner){
+            struct message_queue *q=msg->owner->incoming;
+            mutex_lock(&q->lock);
+            if(--msg->owner->pending==0) condvar_broadcast(&q->space_avail_cond);
+            mutex_unlock(&q->lock);
+        }
+        message_queue_put(params->compressed_chunks_queue, msg);
 	}
 	return NULL;
 }
@@ -238,14 +390,38 @@ parallel_chunk_compressor_destroy(struct chunk_compressor *_ctx)
 	if (ctx == NULL)
 		return;
 
-	if (ctx->num_started_threads != 0) {
+
+	if(ctx->started_lanes){
+        message_queue_terminate(&ctx->gpu_queue);
+        for(i=0;i<ctx->started_lanes;i++) thread_join(&ctx->lanes[i].thread);
+    }
+    if (ctx->num_started_threads != 0) {
 		message_queue_terminate(&ctx->chunks_to_compress_queue);
 
 		for (i = 0; i < ctx->num_started_threads; i++)
 			thread_join(&ctx->thread_data[i].thread);
 	}
 
-	message_queue_destroy(&ctx->chunks_to_compress_queue);
+    tune_stop(ctx->tuner);
+	if(ctx->profile && ctx->started){
+        unsigned long long idle=0,busy=0,jobs=0,held=0,feed=0;
+        for(i=0;i<ctx->num_started_threads;i++){
+            idle+=ctx->thread_data[i].idle;
+            busy+=ctx->thread_data[i].busy;
+            jobs+=ctx->thread_data[i].jobs;
+        }
+        for(i=0;i<ctx->started_lanes;i++){
+            held+=ctx->lanes[i].held;
+            feed+=ctx->lanes[i].idle;
+        }
+        fwprintf(stderr,L"[wim-gpu] pipelineNs=%llu idleNs=%llu busyNs=%llu outputWaitNs=%llu feedNs=%llu heldNs=%llu jobs=%llu reordered=%llu noBuffer=%llu lanes=%u pool=%llu work=%llu parsers=%u\n",
+            wgpu_now()-ctx->started,idle,busy,ctx->output_wait,feed,held,jobs,
+            ctx->reordered,ctx->starved,ctx->started_lanes,(unsigned long long)ctx->num_messages,
+            (unsigned long long)ctx->msgs[0].num_alloc_chunks,ctx->num_started_threads);
+    }
+    for(i=0;i<WGPU_MAX_SLOTS;i++) wgpu_destroy(ctx->lanes[i].gpu);
+    message_queue_destroy(&ctx->gpu_queue);
+    message_queue_destroy(&ctx->chunks_to_compress_queue);
 	message_queue_destroy(&ctx->compressed_chunks_queue);
 
 	if (ctx->thread_data != NULL)
@@ -259,6 +435,14 @@ parallel_chunk_compressor_destroy(struct chunk_compressor *_ctx)
 	FREE(ctx);
 }
 
+static void flush_batch(struct parallel_chunk_compressor *ctx)
+{
+    if(!ctx->head) return;
+    message_queue_put(&ctx->gpu_queue,ctx->head);
+    ctx->head=ctx->tail=NULL;
+    ctx->pending_chunks=0;
+}
+
 static void
 submit_compression_msg(struct parallel_chunk_compressor *ctx)
 {
@@ -266,8 +450,62 @@ submit_compression_msg(struct parallel_chunk_compressor *ctx)
 
 	msg->complete = false;
 	list_add_tail(&msg->submission_list, &ctx->submitted_msgs);
-	message_queue_put(&ctx->chunks_to_compress_queue, msg);
+	if(ctx->batch){
+        if(ctx->pending_chunks+msg->num_filled_chunks>ctx->batch) flush_batch(ctx);
+        msg->batch_next=NULL;
+        if(ctx->tail) ctx->tail->batch_next=msg;
+        else ctx->head=msg;
+        ctx->tail=msg;
+        ctx->pending_chunks+=(unsigned)msg->num_filled_chunks;
+        if(ctx->pending_chunks==ctx->batch) flush_batch(ctx);
+    } else message_queue_put(&ctx->chunks_to_compress_queue, msg);
 	ctx->next_submit_msg = NULL;
+}
+
+static void set_limit(struct message_queue *q,unsigned limit)
+{
+    mutex_lock(&q->lock);
+    q->limit=limit;
+    condvar_broadcast(&q->msg_avail_cond);
+    mutex_unlock(&q->lock);
+}
+
+static void apply_control(struct parallel_chunk_compressor *ctx)
+{
+    if(!ctx->tuner) return;
+    struct tune_state *s=&ctx->target;
+    if(tune_snapshot(ctx->tuner,s)){
+        set_limit(&ctx->chunks_to_compress_queue,s->workers);
+        set_limit(&ctx->gpu_queue,s->lanes);
+        unsigned batch=max(s->batch,ctx->work);
+        if(ctx->pending_chunks>=batch) flush_batch(ctx);
+        ctx->batch=batch;
+    }
+    /* Only the producer touches these lists. Keep the descriptor array
+     * stable and never reclaim submitted, borrowed or in-flight buffers. */
+    while(ctx->live>s->pool && !list_empty(&ctx->available_msgs)){
+        struct message *m=list_entry(ctx->available_msgs.next,struct message,list);
+        list_del(&m->list);
+        destroy_message(m);
+        memset(m,0,sizeof(*m));
+        list_add_tail(&m->list,&ctx->retired);
+        ctx->live--;
+    }
+    while(ctx->live<s->pool && !list_empty(&ctx->retired)){
+        struct message *m=list_entry(ctx->retired.next,struct message,list);
+        if(init_message(m,ctx->work,ctx->base.out_chunk_size)){
+            destroy_message(m);
+            list_del(&m->list);
+            memset(m,0,sizeof(*m));
+            list_add_tail(&m->list,&ctx->retired);
+            s->pool=ctx->live;
+            tune_failed(ctx->tuner);
+            break;
+        }
+        list_del(&m->list);
+        list_add_tail(&m->list,&ctx->available_msgs);
+        ctx->live++;
+    }
 }
 
 static void *
@@ -276,11 +514,14 @@ parallel_chunk_compressor_get_chunk_buffer(struct chunk_compressor *_ctx)
 	struct parallel_chunk_compressor *ctx = (struct parallel_chunk_compressor *)_ctx;
 	struct message *msg;
 
+    apply_control(ctx);
 	if (ctx->next_submit_msg) {
 		msg = ctx->next_submit_msg;
 	} else {
-		if (list_empty(&ctx->available_msgs))
-			return NULL;
+		if (list_empty(&ctx->available_msgs)) {
+            ctx->starved++;
+            return NULL;
+        }
 
 		msg = list_entry(ctx->available_msgs.next, struct message, list);
 		list_del(&msg->list);
@@ -324,10 +565,23 @@ parallel_chunk_compressor_get_compression_result(struct chunk_compressor *_ctx,
 		if (list_empty(&ctx->submitted_msgs))
 			return false;
 
-		while (!(msg = list_entry(ctx->submitted_msgs.next,
-					  struct message,
-					  submission_list))->complete)
-			message_queue_get(&ctx->compressed_chunks_queue)->complete = true;
+		msg=list_entry(ctx->submitted_msgs.next,struct message,submission_list);
+        /* A partial batch can be held while earlier work completes. Flush
+         * before waiting for its first message, including end of input. */
+        if(ctx->head==msg) flush_batch(ctx);
+        if(!msg->complete){
+            u64 start=ctx->profile ? wgpu_now() : 0;
+            do {
+                struct message *done=message_queue_get(&ctx->compressed_chunks_queue,0,NULL);
+                done->complete=true;
+                if(done!=msg) ctx->reordered++;
+            } while(!msg->complete);
+            if(ctx->profile){
+                u64 delta=wgpu_now()-start;
+                ctx->output_wait+=delta;
+                tune_record(ctx->tuner,ORDER_WAIT,delta);
+            }
+        }
 
 		ctx->next_ready_msg = msg;
 		ctx->next_chunk_idx = 0;
@@ -341,6 +595,7 @@ parallel_chunk_compressor_get_compression_result(struct chunk_compressor *_ctx,
 		*csize_ret = msg->uncompressed_chunk_sizes[ctx->next_chunk_idx];
 	}
 	*usize_ret = msg->uncompressed_chunk_sizes[ctx->next_chunk_idx];
+    if(ctx->tuner) tune_complete(ctx->tuner,*usize_ret);
 
 	if (++ctx->next_chunk_idx == msg->num_filled_chunks) {
 		list_del(&msg->submission_list);
@@ -362,13 +617,18 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 	unsigned i;
 	int ret;
 	unsigned desired_num_threads;
+    unsigned gpu_batch = 0;
+#ifdef _WIN32
+    if (out_ctype == WIMLIB_COMPRESSION_TYPE_LZX && out_chunk_size == 32768)
+        gpu_batch = wgpu_batch_size();
+#endif
 
 	wimlib_assert(out_chunk_size > 0);
 
 	if (num_threads == 0)
 		num_threads = get_available_cpus();
 
-	if (num_threads == 1)
+	if (num_threads == 1 && !gpu_batch)
 		return -1;
 
 	if (max_memory == 0)
@@ -383,7 +643,7 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 		chunks_per_msg = 2;
 		chunks_per_msg += num_threads * (65536 / out_chunk_size) / 16;
 		chunks_per_msg = max(chunks_per_msg, 2);
-		chunks_per_msg = min(chunks_per_msg, MAX_CHUNKS_PER_MSG);
+		chunks_per_msg = min(chunks_per_msg, 16);
 		msgs_per_thread = 2;
 	} else {
 		/* Big chunks: Just have one buffer per thread --- more would
@@ -391,10 +651,17 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 		chunks_per_msg = 1;
 		msgs_per_thread = 1;
 	}
-	for (;;) {
-		approx_mem_required =
+	#ifdef _WIN32
+    if (gpu_batch) {
+        chunks_per_msg=min(gpu_batch,setting("WIMLIB_GPU_WORK",4,256));
+        msgs_per_thread=setting("WIMLIB_GPU_QUEUE",8,128);
+    }
+#endif
+    for (;;) {
+        approx_mem_required =
+            (u64)gpu_batch * wgpu_slots() * (32768 * 6 + 260) +
 			(u64)chunks_per_msg *
-			(u64)msgs_per_thread *
+			(u64)msgs_per_thread * 2 *
 			(u64)num_threads *
 			(u64)out_chunk_size
 			+ out_chunk_size
@@ -421,7 +688,7 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 			desired_num_threads, num_threads);
 	}
 
-	if (num_threads == 1)
+	if (num_threads == 1 && !gpu_batch)
 		return -2;
 
 	ret = WIMLIB_ERR_NOMEM;
@@ -437,6 +704,12 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 	ctx->base.get_compression_result = parallel_chunk_compressor_get_compression_result;
 
 	ctx->num_thread_data = num_threads;
+    ctx->batch=gpu_batch;
+    ctx->profile=wgpu_metrics_enabled();
+    if(gpu_batch){
+        ret=message_queue_init(&ctx->gpu_queue);
+        if(ret) goto err;
+    }
 
 	ret = message_queue_init(&ctx->chunks_to_compress_queue);
 	if (ret)
@@ -456,16 +729,45 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 
 		dat = &ctx->thread_data[i];
 
-		dat->chunks_to_compress_queue = &ctx->chunks_to_compress_queue;
+		dat->profile=ctx->profile;
+        dat->rank=i;
+        dat->chunks_to_compress_queue = &ctx->chunks_to_compress_queue;
 		dat->compressed_chunks_queue = &ctx->compressed_chunks_queue;
-		ret = wimlib_create_compressor(out_ctype, out_chunk_size,
+		#ifdef _WIN32
+        if(gpu_batch) wgpu_consumer_mode(1);
+#endif
+        ret = wimlib_create_compressor(out_ctype, out_chunk_size,
 					       WIMLIB_COMPRESSOR_FLAG_DESTRUCTIVE,
 					       &dat->compressor);
-		if (ret)
+#ifdef _WIN32
+        if(gpu_batch) wgpu_consumer_mode(0);
+#endif
+        if (ret)
 			goto err;
 	}
 
-	for (ctx->num_started_threads = 0;
+	#ifdef _WIN32
+    if(gpu_batch){
+        for(i=0;i<wgpu_slots();i++){
+            struct lane *lane=&ctx->lanes[i];
+            lane->rank=i;
+            lane->incoming=&ctx->gpu_queue;
+            lane->ready=&ctx->chunks_to_compress_queue;
+            lane->profile=ctx->profile;
+            lane->gpu=wgpu_lane();
+        }
+        for(i=0;i<wgpu_slots();i++){
+            if(!thread_create(&ctx->lanes[i].thread,dispatch_proc,&ctx->lanes[i])){
+                if(ctx->started_lanes) break;
+                ret=WIMLIB_ERR_NOMEM;
+                goto err;
+            }
+            ctx->started_lanes++;
+        }
+    }
+#endif
+    ret=WIMLIB_ERR_NOMEM;
+    for (ctx->num_started_threads = 0;
 	     ctx->num_started_threads < num_threads;
 	     ctx->num_started_threads++)
 	{
@@ -486,19 +788,116 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 	ctx->num_messages = ctx->num_started_threads * msgs_per_thread;
 	ctx->msgs = allocate_messages(ctx->num_messages,
 				      chunks_per_msg, out_chunk_size);
-	if (ctx->msgs == NULL)
-		goto err;
+#ifdef _WIN32
+    while (!ctx->msgs && ctx->started_lanes && ctx->num_messages > 2 &&
+           setting("WIMLIB_GPU_ADAPTIVE",0,1)) {
+        ctx->num_messages = max((size_t)2,ctx->num_messages/2);
+        ctx->msgs = allocate_messages(ctx->num_messages,chunks_per_msg,out_chunk_size);
+    }
+#endif
+    if (!ctx->msgs)
+        goto err;
 
 	INIT_LIST_HEAD(&ctx->available_msgs);
 	for (size_t i = 0; i < ctx->num_messages; i++)
 		list_add_tail(&ctx->msgs[i].list, &ctx->available_msgs);
 
 	INIT_LIST_HEAD(&ctx->submitted_msgs);
+    INIT_LIST_HEAD(&ctx->retired);
+    ctx->live=ctx->num_messages;
+    ctx->work=chunks_per_msg;
+#ifdef _WIN32
+    if(ctx->started_lanes)
+        ctx->tuner=tune_start(ctx->num_started_threads,ctx->started_lanes,
+            ctx->live,ctx->batch,ctx->lanes[0].gpu);
+    /* No jobs have been submitted yet. The first queue handoff publishes
+     * these pointers. Stop the sampler only after joining all workers. */
+    for(i=0;i<ctx->started_lanes;i++) ctx->lanes[i].tuner=ctx->tuner;
+    for(i=0;i<ctx->num_started_threads;i++) ctx->thread_data[i].tuner=ctx->tuner;
+#endif
 
-	*compressor_ret = &ctx->base;
+	if(ctx->profile) ctx->started=wgpu_now();
+    *compressor_ret = &ctx->base;
 	return 0;
 
 err:
 	parallel_chunk_compressor_destroy(&ctx->base);
 	return ret;
 }
+#ifdef _WIN32
+/* Private benchmark entry point for this build's imagex. Caller runs in a
+ * fresh process. Load and prefault both buffers before the measured loop. */
+WIMLIBAPI int wimlib_gpu_memory_test(const wchar_t *, unsigned);
+WIMLIBAPI int wimlib_gpu_memory_test(const wchar_t *name, unsigned threads)
+{
+    const int type=WIMLIB_COMPRESSION_TYPE_LZX;
+    struct chunk_compressor *ctx=NULL;
+    struct wimlib_decompressor *dec=NULL;
+    unsigned char *src=NULL,*out=NULL,*check=NULL;
+    u32 *sizes=NULL;
+    int rc=1;
+    size_t submitted=0,received=0,total=0;
+    FILE *file=NULL;
+    if(!threads || threads>64 || wimlib_global_init(0)) return 1;
+    file=_wfopen(name,L"rb");
+    if(!file || _fseeki64(file,0,SEEK_END)) goto done;
+    long long length=_ftelli64(file);
+    if(length<=0 || length>17179881185LL || _fseeki64(file,0,SEEK_SET)) goto done;
+    size_t bytes=(size_t)length;
+    src=malloc(bytes);
+    out=malloc(bytes);
+    check=malloc(32768);
+    sizes=calloc((bytes+32767)/32768,sizeof(*sizes));
+    if(!src || !out || !check || !sizes) goto done;
+    for(size_t i=0;i<bytes;){
+        size_t n=min(bytes-i,1048576u);
+        if(fread(src+i,1,n,file)!=n) goto done;
+        i+=n;
+    }
+    for(size_t i=0;i<bytes;i+=4096) ((volatile unsigned char *)out)[i]=0;
+    if(wimlib_set_default_compression_level(type,50) ||
+       wimlib_create_decompressor(type,32768,&dec)) goto done;
+    int err=new_parallel_chunk_compressor(type,32768,threads,0,&ctx);
+    if(err<0) err=new_serial_chunk_compressor(type,32768,&ctx);
+    if(err || !ctx) goto done;
+    unsigned long long start=wgpu_now();
+    while(received<bytes){
+        void *buf;
+        if(submitted<bytes && (buf=ctx->get_chunk_buffer(ctx))!=NULL){
+            u32 n=(u32)min(bytes-submitted,32768u);
+            memcpy(buf,src+submitted,n);
+            ctx->signal_chunk_filled(ctx,n);
+            submitted+=n;
+        } else {
+            const void *data;
+            u32 cs,us;
+            if(!ctx->get_compression_result(ctx,&data,&cs,&us) ||
+               us!=min(bytes-received,32768u) || !cs || cs>us) goto done;
+            sizes[received/32768]=cs;
+            memcpy(out+received,data,cs);
+            total+=cs;
+            received+=us;
+        }
+    }
+    unsigned long long elapsed=wgpu_now()-start;
+    ctx->destroy(ctx);
+    ctx=NULL;
+    for(size_t i=0;i<bytes;i+=32768){
+        u32 n=(u32)min(bytes-i,32768u), cs=sizes[i/32768];
+        if(cs==n) memcpy(check,out+i,n);
+        else if(wimlib_decompress(out+i,cs,check,n,dec)) goto done;
+        if(memcmp(src+i,check,n)) goto done;
+    }
+    fwprintf(stderr,L"[wim-gpu] memoryNs=%llu sourceBytes=%llu packedBytes=%llu verified=1\n",
+             elapsed,(unsigned long long)bytes,(unsigned long long)total);
+    rc=0;
+done:
+    if(ctx) ctx->destroy(ctx);
+    if(dec) wimlib_free_decompressor(dec);
+    if(file) fclose(file);
+    free(src); free(out); free(check); free(sizes);
+    if(rc) fwprintf(stderr,L"[wim-gpu] memory test failed loading, allocating, compressing or verifying\n");
+    wimlib_global_cleanup();
+    return rc;
+}
+#endif

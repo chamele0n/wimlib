@@ -168,7 +168,8 @@ libwim_la_SOURCES += src/ntfs-3g_apply.c	\
 endif
 
 if WINDOWS_NATIVE_BUILD
-libwim_la_SOURCES += src/wimboot.c			\
+libwim_la_SOURCES += src/adaptive.c src/adaptive.h src/adaptive_policy.h \
+                     src/lzx_gpu.c src/lzx_gpu.h src/gpu_io.h src/wimboot.c			\
 		     src/win32_common.c			\
 		     src/win32_apply.c			\
 		     src/win32_capture.c		\
@@ -179,7 +180,7 @@ libwim_la_SOURCES += src/wimboot.c			\
 		     include/wimlib/win32_common.h	\
 		     include/wimlib/win32_vss.h		\
 		     include/wimlib/wof.h
-PLATFORM_LIBS = -lntdll
+PLATFORM_LIBS = -lntdll -lpdh -ldxgi -lpsapi
 else
 libwim_la_SOURCES += src/unix_apply.c		\
 		     src/unix_capture.c

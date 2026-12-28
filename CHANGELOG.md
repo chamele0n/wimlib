@@ -1,0 +1,147 @@
+# GPU fork changelog
+
+This file tracks the Windows GPU experiments based on upstream wimlib 1.14.5
+(cd5e231c). [NEWS.md](NEWS.md) remains the upstream release history.
+V1 through V6 are reconstructed from the saved source snapshots and test
+reports. These labels describe prototypes, not Git tags or upstream releases.
+Add new fork changes at the top, including verification status.
+
+## V7.2 — Experimental Windows preview
+
+- Added predictive CPU worker scaling using baseline load, observed cost
+  per worker and available headroom. Added MaxWorkerStep, RampPercent
+  and a Throughput profile that keeps Short Compact.
+- Separate CPU, dispatch, decoder and memory decisions, cooldowns and
+  targeted rollback. Sample pressure every second and space performance
+  probes at 2, 10 and 15 seconds as the export progresses.
+- Track idle, ordered wait, transfer and decoder time. Adapt active GPU
+  batch size below the requested ceiling and reclaim idle resources.
+- Improved PerfMon wildcard sizing, adapter matching and error diagnostics.
+  Added optional NVIDIA driver telemetry fallback when a unique device
+  matches. OpenCL remains the default. CUDA work and custom PerfMon
+  publication are deferred.
+- Separate main and secondary pipeline samples in summaries and tuning
+  history. Added Adaptive-Pipelines.csv and per-controller decisions.
+  Verified hardware profiles include batch and worker settings and expire
+  after 30 days. Both ISO entry points share the new controls.
+- Stop sampling chunks once the layout decision is certain. Limit alternate
+  match searches to longer hits with materially shorter offsets.
+- Added synthetic counter, scheduling and PowerShell regression checks.
+  Replayed V7.1 telemetry. Real GPU speed and output size remain untested.
+
+## V7.1 — Windows OpenCL preview
+
+- The patched WIM Cold Compact export took 63.743 s and Adaptive took
+  64.532 s in single runs. Both main pipelines finished with 18 workers.
+  The old Compact summary included two secondary single-worker jobs.
+  NVIDIA recorded 18.02% and 20.78% average utilization while native
+  GPU readings were unavailable.
+
+- Fixed the MSYS2 static-only build by defining DXGI interface IDs from
+  the SDK headers. Refresh stale linker settings on rebuild and report a
+  missing libwim DLL before packaging.
+- Fixed the MSYS2 CLANG64 build error in the PerfMon adapter lookup.
+  Use the explicitly sized Windows formatter for the GPU LUID token.
+
+- Added an opt-in Windows controller with Balanced, Background, Speed and
+  Quality profiles. Manual runs retain fixed settings. Sample existing
+  PerfMon counters through PDH and supplement them with DXGI memory budgets.
+  Custom PerfMon counter publication is deferred until scaling is validated.
+- Ramp up over an eight-second trial period. Require consecutive high readings
+  from the same resource for throttling. Include memory reserves, emergency
+  thresholds, recovery hysteresis, cooldown and throughput rollback.
+- Adjust active parser workers, GPU dispatch lanes, batch target, host buffer
+  pool and decoder concurrency. Retire buffers only after borrowers finish.
+  Retry smaller initial host pools on allocation failure in adaptive mode.
+- Add optional mixed Compact and Tile chunks with selective alternative
+  matches, 64/128/256-byte tiles, and separate decode and verify lane counts.
+  Rebuild the optional CUDA plugin for the changed kernel interface.
+- Share tuning controls across the benchmark and ISO scripts, save sample and
+  decision CSVs, and cache worker counts from verified runs by configuration.
+- Added policy, live monitor and host-side layout tests. Real export speed,
+  compression ratio, GPU-specific readings and Windows Setup remain unverified.
+
+## V7 — OpenCL preview
+
+On the patched WIM at 16 threads with parallel decode, three-run medians
+were 89.197 s CPU, 70.642 s V6 Short, 63.027 s V7 Short Compact and
+66.611 s V7 Paired Compact. The V7 outputs were 27.570 and 19.754 MiB
+larger than CPU respectively. The 20-thread Short Compact result of 59.016 s
+was a single run. Native CUDA performance remains unmeasured.
+
+- Replaced the fixed 5070 Ti device filter with OpenCL capability checks
+  and automatic ranking. Added a measured device comparison, explicit
+  device selection and an optional Windows CUDA plugin built from shared kernels.
+- Added Compact offset-only transfer for Short, Legacy and Paired. Recover
+  match lengths on the host from validated data. Added Tile for Short,
+  with GPU selection and up to 42 nonoverlapping starts per 128 bytes.
+  The host still decides LZX repeat offsets and emits the bitstream.
+- Added optional bounded CPU parser search and four-lane Windows decoding
+  of full groups of 16 independent 32 KiB LZX chunks.
+- Added a V6 Short reference, per-backend export and verification timings,
+  transfer counters, ISO integration and an isolated single-index recapture test.
+- These results cover one OpenCL machine and image. Windows deployment remains unverified.
+
+## V6 — Compression quality and real media
+
+- Added Short two-byte CPU matches, Paired alternate offsets and the Legacy
+  option. Added a SIMD parser experiment, scalar comparison, optional
+  asynchronous read-ahead, export I/O timing and NVIDIA telemetry.
+- Fixed the real-WIM runner's executable selection on Windows PowerShell.
+  Added optional wimlib index export, recompression and verification to
+  the companion ISO scripts. DISM continued to handle package servicing.
+- Patched Server 2019 WIM, i9-12900K and RTX 5070 Ti, 12 threads, batch 64,
+  three buffers, queue depth 8, work size 4. All nine exports verified.
+  These are medians from the supplied three-run comparison.
+
+| Mode | Seconds | MiB | Extra MiB over CPU |
+| --- | ---: | ---: | ---: |
+| CPU | 104.3784 | 7606.84 | 0 |
+| Short | 75.5573 | 7634.41 | 27.570 |
+| Paired | 81.5215 | 7626.59 | 19.754 |
+
+## V5 — Shared dispatcher pipeline
+
+- Decoupled GPU submission from CPU parsing using shared dispatch queues,
+  reference-counted batches and ordered completion. Added queue, idle,
+  parse, cache, encoding and transfer statistics.
+- Added synthetic in-memory round trips, experimental tile parsing and
+  run pruning, and verified exports of real WIMs with rotating test order.
+- Original unpatched WIM median fell from 58.690 to 37.054 seconds with
+  approximately 41.13 MiB additional output.
+
+## V4 — Match selection and profiling
+
+- Introduced selective validation, optional exhaustive checking, mapped
+  host staging and sparse result transfers with dense overflow handling.
+- Compared scored candidates and longest matches. Expanded repeated
+  synthetic comparisons and CPU-relative size and throughput reports.
+
+## V3 — GPU link construction
+
+- Moved predecessor construction to OpenCL and added a CPU reference check.
+  Instrumented upload, predecessor generation, search, download, preparation,
+  validation and waiting. Distinguished GPU chunk coverage from utilization.
+
+## V2.1 — Diagnostics
+
+- Added per-worker CPU fallback reporting, OpenCL operation names and error
+  codes. Continued comparisons after hybrid runs. No dedicated hardware
+  benchmark was reported for this interim version.
+
+## V2 — Batching
+
+- Batched 32 KiB chunks, overlapped transfers using asynchronous queues
+  and added comparison against the original GPU executable. Made the
+  benchmark child process interruptible from PowerShell.
+- The 4 GiB eight-thread synthetic run reached 304.74 MiB/s at batch 64.
+  CPU results varied substantially between runs.
+
+## V1 — First Windows prototype
+
+- Added opt-in GPU-assisted LZX match search with CPU parsing and encoding,
+  a Windows MSYS2 build launcher, GPU diagnostics and synthetic captures
+  checked with verify, apply and SHA-256.
+- Added thread sweeps and reusable deterministic input with a cached digest.
+  A 4 GiB four-thread run measured 136.68 MiB/s GPU versus 294.09 MiB/s CPU.
+  At 48 threads some workers failed initialization, motivating hybrid reporting.

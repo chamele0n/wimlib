@@ -1,0 +1,480 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Windows controller. Only the monitor owns the PDH query and DXGI interfaces.
+ * The producer consumes a copied configuration between messages. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+/* Define the DXGI interface IDs here. Linking the static dxguid archive
+ * makes MSYS2 libtool suppress the shared libwim build. */
+#include <initguid.h>
+#include <dxgi1_4.h>
+#include <pdh.h>
+#include <psapi.h>
+#include <pdhmsg.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <wchar.h>
+#include "adaptive.h"
+#include "adaptive_policy.h"
+
+struct tuning {
+    SRWLOCK lock;
+    HANDLE stop, thread;
+    struct controller c;
+    struct tune_state published;
+    volatile LONG dirty, failure, decoder;
+    volatile LONG64 bytes, timings[TUNE_COUNT];
+    LONG pipeline;
+    LUID luid;
+    int identified;
+    char name[512];
+    struct tuning *previous;
+};
+static _Thread_local struct tuning *current;
+static volatile LONG sequence;
+void tune_record(struct tuning *t,enum tune_metric kind,unsigned long long ns)
+{
+    if(t) InterlockedAdd64(&t->timings[kind],(LONG64)ns);
+}
+void tune_decode_time(unsigned long long ns)
+{
+    tune_record(current,DECODE_TIME,ns);
+}
+static int setting_int(const char *key,int def,int low,int high)
+{
+    const char *v=getenv(key);
+    if(!v || !*v) return def;
+    char *end;
+    long n=strtol(v,&end,10);
+    return *end || n<low || n>high ? def : (int)n;
+}
+#define SET(key,d,l,h) setting_int("WIMLIB_GPU_" #key,d,l,h)
+unsigned tune_capacity(void)
+{
+    return SET(DECODERS,4,1,8);
+}
+unsigned tune_decoders(void)
+{
+    if(current) return (unsigned)InterlockedCompareExchange(&current->decoder,0,0);
+    return SET(DECODERS,4,1,8);
+}
+static void publish(struct tuning *t)
+{
+    struct knobs p=t->c.now;
+    AcquireSRWLockExclusive(&t->lock);
+    t->published=(struct tune_state){p.workers,p.lanes,p.batch,p.pool};
+    InterlockedExchange(&t->decoder,p.decode);
+    InterlockedExchange(&t->dirty,1);
+    ReleaseSRWLockExclusive(&t->lock);
+}
+int tune_snapshot(struct tuning *t,struct tune_state *s)
+{
+    if(!t || !InterlockedExchange(&t->dirty,0)) return 0;
+    AcquireSRWLockShared(&t->lock);
+    *s=t->published;
+    ReleaseSRWLockShared(&t->lock);
+    return 1;
+}
+void tune_complete(struct tuning *t,unsigned bytes)
+{
+    if(t) InterlockedAdd64(&t->bytes,bytes);
+}
+void tune_failed(struct tuning *t)
+{
+    if(t) InterlockedExchange(&t->failure,1);
+}
+
+enum metric { CPU, READY, AVAILABLE, COMMIT, PAGEOUT, READS, GPU, DEDICATED,
+              SHARED, READ_LATENCY, WRITE_LATENCY, DISK_QUEUE, PRIVATE_BYTES, UTILITY, COUNT };
+static const wchar_t *paths[]={
+    L"\\Processor(_Total)\\% Processor Time",
+    L"\\System\\Processor Queue Length",
+    L"\\Memory\\Available MBytes",
+    L"\\Memory\\% Committed Bytes In Use",
+    L"\\Memory\\Pages Output/sec",
+    L"\\Memory\\Page Reads/sec",
+    L"\\GPU Engine(*)\\Utilization Percentage",
+    L"\\GPU Adapter Memory(*)\\Dedicated Usage",
+    L"\\GPU Adapter Memory(*)\\Shared Usage",
+    L"\\PhysicalDisk(_Total)\\Avg. Disk sec/Read",
+    L"\\PhysicalDisk(_Total)\\Avg. Disk sec/Write",
+    L"\\PhysicalDisk(_Total)\\Current Disk Queue Length",
+    NULL,
+    L"\\Processor Information(*)\\% Processor Utility"
+};
+struct sensors {
+    PDH_HQUERY query;
+    PDH_HCOUNTER counters[COUNT];
+    IDXGIAdapter3 *adapter;
+    wchar_t token[64];
+    unsigned char *items;
+    DWORD capacity;
+    double dedicated_mib;
+};
+static void identify(struct tuning *t,struct sensors *s)
+{
+    IDXGIFactory1 *factory=NULL;
+    if(FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1,(void **)&factory))) return;
+    IDXGIAdapter1 *chosen=NULL;
+    DXGI_ADAPTER_DESC1 match={0};
+    unsigned count=0;
+    for(UINT i=0;;i++){
+        IDXGIAdapter1 *a=NULL;
+        if(FAILED(factory->lpVtbl->EnumAdapters1(factory,i,&a))) break;
+        DXGI_ADAPTER_DESC1 desc;
+        char label[512]={0};
+        if(SUCCEEDED(a->lpVtbl->GetDesc1(a,&desc)) && !(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){
+            WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,label,sizeof(label),NULL,NULL);
+            if(t->identified ? !memcmp(&t->luid,&desc.AdapterLuid,sizeof(LUID)) :
+               (*label && *t->name && (!_stricmp(label,t->name) ||
+                 strstr(t->name,label) || strstr(label,t->name)))){
+                count++;
+                if(!chosen){chosen=a;match=desc;continue;}
+            }
+        }
+        a->lpVtbl->Release(a);
+    }
+    if(count==1){
+        /* MinGW may map swprintf to the legacy, unsized _swprintf. */
+        int len = _snwprintf(s->token, _countof(s->token),
+                             L"luid_0x%08x_0x%08x_",
+                             (unsigned)match.AdapterLuid.HighPart,
+                             (unsigned)match.AdapterLuid.LowPart);
+        if (len < 0 || (size_t)len >= _countof(s->token))
+            s->token[0] = L'\0';
+        s->dedicated_mib=(double)match.DedicatedVideoMemory/1048576.0;
+        chosen->lpVtbl->QueryInterface(chosen,&IID_IDXGIAdapter3,(void **)&s->adapter);
+    }
+    if(chosen) chosen->lpVtbl->Release(chosen);
+    factory->lpVtbl->Release(factory);
+}
+static int valid(DWORD status)
+{
+    return status==PDH_CSTATUS_VALID_DATA || status==PDH_CSTATUS_NEW_DATA;
+}
+/* Optional x64 Windows driver API. Resolve only from the system directory.
+ * If two devices have the same name, do not guess which board is active. */
+struct nv_usage { unsigned gpu, memory; };
+struct nv_memory { unsigned long long total, free, used; };
+struct nv_reader {
+    HMODULE dll;
+    void *device;
+    int (*finish)(void);
+    int (*usage)(void *,struct nv_usage *);
+    int (*memory)(void *,struct nv_memory *);
+    int started;
+};
+static void nv_close(struct nv_reader *n)
+{
+    if(n->started) n->finish();
+    if(n->dll) FreeLibrary(n->dll);
+    memset(n,0,sizeof(*n));
+}
+static void nv_open(struct nv_reader *n,const char *label)
+{
+    if(!SET(NVML,1,0,1) || !strstr(label,"NVIDIA")) return;
+    n->dll=LoadLibraryExW(L"nvml.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!n->dll){
+        fwprintf(stderr,L"[adaptive] nvml=unavailable windowsError=%lu\n",GetLastError());
+        return;
+    }
+    int (*start)(void),(*count)(unsigned *),(*device)(unsigned,void **);
+    int (*name)(void *,char *,unsigned);
+    /* Copy function pointers without casting via data pointers. */
+#define RESOLVE(dst,symbol) do { FARPROC f=GetProcAddress(n->dll,symbol); \
+    memcpy(&(dst),&f,sizeof(f)); } while(0)
+    RESOLVE(start,"nvmlInit_v2");
+    RESOLVE(n->finish,"nvmlShutdown");
+    RESOLVE(count,"nvmlDeviceGetCount_v2");
+    RESOLVE(device,"nvmlDeviceGetHandleByIndex_v2");
+    RESOLVE(name,"nvmlDeviceGetName");
+    RESOLVE(n->usage,"nvmlDeviceGetUtilizationRates");
+    RESOLVE(n->memory,"nvmlDeviceGetMemoryInfo");
+#undef RESOLVE
+    unsigned devices=0, matches=0;
+    if(start && n->finish && count && device && name && n->usage && !start()){
+        n->started=1;
+        if(!count(&devices)) for(unsigned i=0;i<devices;i++){
+            void *handle=NULL;
+            char model[256]={0};
+            if(!device(i,&handle) && !name(handle,model,sizeof(model)) &&
+               !_stricmp(model,label)){
+                n->device=handle;
+                matches++;
+            }
+        }
+    }
+    fwprintf(stderr,L"[adaptive] nvmlMatches=%u\n",matches);
+    if(matches!=1) nv_close(n);
+}
+
+/* PDH can return uppercase hexadecimal LUID digits, and instance names
+ * may contain a provider prefix. Compare the entire delimited LUID. */
+static const wchar_t *adapter_instance(const wchar_t *name,const wchar_t *token)
+{
+    if(!*token) return NULL;
+    size_t len=wcslen(token);
+    for(const wchar_t *p=name;*p;p++)
+        if((p==name || p[-1]==L'_') && !_wcsnicmp(p,token,len))
+            return p+len;
+    return NULL;
+}
+static int engine_index(const wchar_t *p)
+{
+    if(!p || _wcsnicmp(p,L"phys_",5)) return -1;
+    wchar_t *end;
+    p+=5;
+    unsigned long phys=wcstoul(p,&end,10);
+    if(end==p || phys>=4 || _wcsnicmp(end,L"_eng_",5)) return -1;
+    p=end+5;
+    unsigned long id=wcstoul(p,&end,10);
+    if(end==p || id>=128 || (*end && *end!=L'_')) return -1;
+    return (int)(phys*128+id);
+}
+static double counter_items(int which,const wchar_t *token,
+                            PDH_FMT_COUNTERVALUE_ITEM_W *v,DWORD count,
+                            unsigned *matched)
+{
+    double peak=-1, total[512]={0};
+    *matched=0;
+    for(DWORD i=0;i<count;i++){
+        const wchar_t *n=v[i].szName;
+        if(!n || !valid(v[i].FmtValue.CStatus)) continue;
+        double x=v[i].FmtValue.doubleValue;
+        if(x<0) continue;
+        if(which==UTILITY){
+            if(!wcsstr(n,L"Total") && x>peak) peak=x;
+            continue;
+        }
+        const wchar_t *suffix=adapter_instance(n,token);
+        if(!suffix) continue;
+        if(which==GPU){
+            int index=engine_index(suffix);
+            if(index<0) continue;
+            x=(total[index]+=x);
+            if(x>100) x=100;
+        }else x/=1048576.0;
+        (*matched)++;
+        if(x>peak) peak=x;
+    }
+    return peak;
+}
+static double metric(struct sensors *s,int which,int report)
+{
+    PDH_HCOUNTER h=s->counters[which];
+    if(!h) return -1;
+    if(which!=GPU && which!=DEDICATED && which!=SHARED && which!=UTILITY){
+        PDH_FMT_COUNTERVALUE v;
+        if(PdhGetFormattedCounterValue(h,PDH_FMT_DOUBLE|PDH_FMT_NOCAP100,NULL,&v) ||
+           !valid(v.CStatus)) return -1;
+        return v.doubleValue;
+    }
+    if(which!=UTILITY && !s->token[0]) return -1;
+    DWORD count=0;
+    PDH_STATUS rc=0;
+    int filled=0;
+    /* Always size with a zero-byte call. PDH does not promise a valid
+     * required size after a nonzero, insufficient buffer. */
+    for(int retry=0;retry<3;retry++){
+        DWORD size=0;
+        rc=PdhGetFormattedCounterArrayW(h,PDH_FMT_DOUBLE,&size,&count,NULL);
+        if(rc!=PDH_MORE_DATA || !size || size>16*1024*1024) break;
+        if(size>s->capacity){
+            unsigned char *p=realloc(s->items,size);
+            if(!p) return -1;
+            s->items=p;s->capacity=size;
+        }
+        size=s->capacity;
+        rc=PdhGetFormattedCounterArrayW(h,PDH_FMT_DOUBLE,&size,&count,
+                                       (PDH_FMT_COUNTERVALUE_ITEM_W *)s->items);
+        if(rc!=PDH_MORE_DATA){filled=!rc;break;}
+    }
+    unsigned matched=0;
+    double value=!filled || !count || !s->items ? -1 :
+        counter_items(which,s->token,(void *)s->items,count,&matched);
+    if(report && which!=UTILITY)
+        fwprintf(stderr,L"[adaptive] counter=%ls code=0x%08lx items=%lu matched=%u\n",
+                 paths[which],(unsigned long)rc,count,matched);
+    return value;
+}
+static DWORD WINAPI monitor(void *arg)
+{
+    struct tuning *t=arg;
+    struct sensors s={0};
+    identify(t,&s);
+    struct nv_reader nv={0};
+    int tried_nv=0;
+    int pdh_misses=0;
+    PDH_STATUS open_status=PdhOpenQueryW(NULL,0,&s.query);
+    if(open_status) fwprintf(stderr,L"[adaptive] open=0x%08lx\n",(unsigned long)open_status);
+    if(!open_status){
+        for(int i=0;i<COUNT;i++){
+            if(!paths[i]) continue;
+            /* Use native wildcard paths on English installations and
+             * English-to-local translation when the path is localized. */
+            PDH_STATUS status=PDH_CSTATUS_NO_COUNTER;
+            if(i==GPU || i==DEDICATED || i==SHARED)
+                status=PdhAddCounterW(s.query,paths[i],0,&s.counters[i]);
+            if(status) status=PdhAddEnglishCounterW(s.query,paths[i],0,&s.counters[i]);
+            if(status){
+                fwprintf(stderr,L"[adaptive] add=%ls code=0x%08lx\n",paths[i],(unsigned long)status);
+                s.counters[i]=NULL;
+            }
+        }
+        PdhCollectQueryData(s.query);
+    }
+    fwprintf(stderr,L"[adaptive] device=%hs adapter=%ls dxgi=%d pdh=%d\n",
+             t->name,s.token[0]?s.token:L"unknown",s.adapter!=NULL,s.query!=NULL);
+    ULONGLONG last=GetTickCount64();
+    LONG64 bytes=InterlockedCompareExchange64(&t->bytes,0,0);
+    while(WaitForSingleObject(t->stop,1000)==WAIT_TIMEOUT){
+        double x[COUNT];
+        int report=t->c.seconds==0 || t->c.seconds==2 || t->c.seconds%30==0;
+        PDH_STATUS status=s.query?PdhCollectQueryData(s.query):PDH_INVALID_HANDLE;
+        if(status && report) fwprintf(stderr,L"[adaptive] collect=0x%08lx\n",(unsigned long)status);
+        for(int i=0;i<COUNT;i++) x[i]=status?-1:metric(&s,i,report);
+        const char *source=x[GPU]>=0?"PDH":"unknown";
+        const char *mem_source=x[DEDICATED]>=0?"PDH":"unknown";
+        if(x[GPU]<0 || x[DEDICATED]<0) pdh_misses++; else pdh_misses=0;
+        if(pdh_misses>=2 && !tried_nv){
+            tried_nv=1;
+            nv_open(&nv,t->name);
+        }
+        if(nv.device && x[GPU]<0){
+            struct nv_usage usage;
+            int rc=nv.usage(nv.device,&usage);
+            if(!rc && usage.gpu<=100){x[GPU]=usage.gpu;source="NVML";}
+            else if(report) fwprintf(stderr,L"[adaptive] nvmlUsageError=%d\n",rc);
+        }
+        if(nv.device && nv.memory && x[DEDICATED]<0){
+            struct nv_memory m;
+            if(!nv.memory(nv.device,&m) && m.total && m.used<=m.total){
+                x[DEDICATED]=(double)m.used/1048576;
+                s.dedicated_mib=(double)m.total/1048576;
+                mem_source="NVML";
+            }
+        }
+        PROCESS_MEMORY_COUNTERS_EX pm={0};
+        pm.cb=sizeof(pm);
+        if(GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS *)&pm,sizeof(pm)))
+            x[PRIVATE_BYTES]=(double)pm.PrivateUsage/1048576;
+        MEMORYSTATUSEX ms={0};
+        ms.dwLength=sizeof(ms);
+        double ram=-1;
+        if(GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys){
+            if(x[AVAILABLE]<0) x[AVAILABLE]=(double)ms.ullAvailPhys/1048576.0;
+            ram=100.0*(1.0-x[AVAILABLE]*1048576.0/ms.ullTotalPhys);
+        }
+        double free_video=-1, vram=-1, budget=-1,used=-1;
+        /* Small firmware reservations on UMA are not a VRAM ceiling. */
+        if(x[DEDICATED]>=0 && s.dedicated_mib>=512){
+            vram=100*x[DEDICATED]/s.dedicated_mib;
+            free_video=s.dedicated_mib-x[DEDICATED];
+            if(free_video<0) free_video=0;
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO info;
+        if(s.adapter && SUCCEEDED(s.adapter->lpVtbl->QueryVideoMemoryInfo(
+             s.adapter,0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)) && info.Budget){
+            budget=(double)info.Budget/1048576;
+            used=(double)info.CurrentUsage/1048576;
+            if(100*used/budget>vram) vram=100*used/budget;
+            double head=used>=budget?0:budget-used;
+            if(free_video<0 || head<free_video) free_video=head;
+        }
+        LONG64 next=InterlockedCompareExchange64(&t->bytes,0,0);
+        ULONGLONG now=GetTickCount64();
+        double rate=(double)(next-bytes)*1000.0/1048576.0/(now-last);
+        double span=(double)(now-last)*1000000.0;
+        bytes=next;last=now;
+        double use[TUNE_COUNT];
+        for(int i=0;i<TUNE_COUNT;i++)
+            use[i]=100.0*InterlockedExchange64(&t->timings[i],0)/span;
+        struct sample sample={{x[CPU],x[GPU],ram,vram},x[AVAILABLE],free_video,
+            x[PAGEOUT],x[COMMIT],rate,InterlockedExchange(&t->failure,0),
+            use[FEED_IDLE]/t->c.now.lanes,use[PARSER_IDLE]/t->c.now.workers,
+            use[ORDER_WAIT],use[TRANSFER]/t->c.now.lanes,use[DECODE_TIME]};
+        struct knobs before=t->c.now;
+        const char *why=control_step(&t->c,&sample);
+        struct knobs p=t->c.now;
+        if(memcmp(&before,&p,sizeof(p))) publish(t);
+        fwprintf(stderr,L"[adaptive] tick=%d action=%hs MiBps=%.2f cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f availableMiB=%.1f commitPct=%.2f pagesOut=%.2f pageReads=%.2f dedicatedMiB=%.1f sharedMiB=%.1f budgetMiB=%.1f processVideoMiB=%.1f privateMiB=%.1f processorQueue=%.1f peakCore=%.1f diskReadSec=%.6f diskWriteSec=%.6f diskQueue=%.2f previous=%d workers=%d lanes=%d pool=%d batch=%d decode=%d pipeline=%ld gpuSource=%hs memorySource=%hs cpuAction=%hs gpuAction=%hs decodeAction=%hs memoryAction=%hs interval=%d baseline=%d workerCost=%.3f feedIdle=%.2f parserIdle=%.2f outputWait=%.2f transferPct=%.2f decodeBusy=%.2f\n",
+            t->c.seconds,why,rate,x[CPU],x[GPU],ram,vram,x[AVAILABLE],x[COMMIT],
+            x[PAGEOUT],x[READS],x[DEDICATED],x[SHARED],budget,used,x[PRIVATE_BYTES],
+            x[READY],x[UTILITY],x[READ_LATENCY],x[WRITE_LATENCY],x[DISK_QUEUE],
+            before.workers,p.workers,p.lanes,p.pool,p.batch,p.decode,t->pipeline,source,mem_source,
+            t->c.axis[0].reason,t->c.axis[1].reason,t->c.axis[2].reason,t->c.axis[3].reason,
+            period(&t->c),t->c.cfg.baseline,t->c.cost,sample.feed_idle,sample.parser_idle,
+            sample.output_wait,sample.transfer,sample.decoding);
+    }
+    nv_close(&nv);
+    if(s.query) PdhCloseQuery(s.query);
+    if(s.adapter) s.adapter->lpVtbl->Release(s.adapter);
+    free(s.items);
+    return 0;
+}
+
+struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned batch,
+                          struct gpu_search *gpu)
+{
+    if(!SET(ADAPTIVE,0,0,1) || !workers || !lanes || !pool) return NULL;
+    struct tuning *t=calloc(1,sizeof(*t));
+    if(!t) return NULL;
+    struct limits l={0};
+    l.hi=lesser((int)workers,SET(MAX_THREADS,64,1,64));
+    l.lo=lesser(l.hi,SET(MIN_THREADS,4,1,64));
+    l.lanes=lanes;l.pool=pool;l.batch=batch;
+    t->pipeline=InterlockedIncrement(&sequence);
+    l.work=lesser(l.batch,SET(WORK,4,1,256));
+    l.decode=SET(PARALLEL_DECODE,0,0,1)?SET(DECODERS,4,1,8):1;
+    l.max_step=SET(MAX_STEP,8,1,8);
+    l.aggression=SET(AGGRESSION,100,25,150);
+    l.steady=SET(STEADY,15,2,120);
+    l.mem_cool=SET(MEM_COOLDOWN,15,1,120);
+    l.baseline=SET(BASELINE,-1,0,100);
+    l.warm_batch=SET(WARM_BATCH,0,0,2048);
+    l.high[0]=SET(MAX_CPU,85,10,100);
+    l.high[1]=SET(MAX_GPU,90,10,100);
+    l.high[2]=SET(MAX_RAM,75,10,100);
+    l.high[3]=SET(MAX_VRAM,85,10,100);
+    l.samples[0]=SET(CPU_SAMPLES,3,2,60);
+    l.samples[1]=SET(GPU_SAMPLES,3,2,60);
+    l.samples[2]=SET(RAM_SAMPLES,3,2,60);
+    l.samples[3]=SET(VRAM_SAMPLES,3,2,60);
+    l.emergency=SET(EMERGENCY_SAMPLES,2,2,60);
+    l.recovery=SET(RECOVERY_SAMPLES,5,2,60);
+    l.cooldown=SET(COOLDOWN,10,1,120);
+    l.tune=SET(TUNE_SECONDS,10,2,10);
+    l.interval=SET(MONITOR_INTERVAL,10,2,60);
+    l.gain=SET(GAIN,3,0,50);
+    l.reserve_ram=SET(RESERVE_RAM,0,0,1048576);
+    l.reserve_vram=SET(RESERVE_VRAM,0,0,1048576);
+    l.warm=SET(WARM,0,0,64);
+    MEMORYSTATUSEX ms={0};
+    ms.dwLength=sizeof(ms);
+    if(!GlobalMemoryStatusEx(&ms) || (int)ms.dwMemoryLoad>=l.high[RAM_LOAD]-10 ||
+       ms.ullAvailPhys/1048576 < (unsigned)l.reserve_ram)
+        l.warm=l.warm_batch=0;
+    begin_control(&t->c,l);
+    t->identified=wgpu_adapter(gpu,&t->luid,t->name,sizeof(t->name));
+    publish(t);
+    t->stop=CreateEventW(NULL,TRUE,FALSE,NULL);
+    if(t->stop) t->thread=CreateThread(NULL,0,monitor,t,0,NULL);
+    if(!t->thread){
+        if(t->stop) CloseHandle(t->stop);
+        free(t);
+        fwprintf(stderr,L"[adaptive] monitor unavailable; fixed settings\n");
+        return NULL;
+    }
+    t->previous=current;
+    current=t;
+    return t;
+}
+void tune_stop(struct tuning *t)
+{
+    if(!t) return;
+    SetEvent(t->stop);
+    WaitForSingleObject(t->thread,INFINITE);
+    if(current==t) current=t->previous;
+    CloseHandle(t->thread);
+    CloseHandle(t->stop);
+    free(t);
+}

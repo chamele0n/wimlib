@@ -363,7 +363,17 @@ struct lzx_costs {
 struct lzx_output_bitstream;
 
 /* The main LZX compressor structure */
+#include "lzx_gpu.h"
+#if defined(__SSE2__) && defined(_WIN32)
+#include <emmintrin.h>
+#endif
 struct lzx_compressor {
+    struct gpu_search *gpu;
+    unsigned gpu_id;
+    struct wgpu_metrics metrics;
+    int vector_parse;
+    int fast_enabled, fast_parse;
+    unsigned long long gpu_eligible;
 
 	/* The buffer for preprocessed input data, if not using destructive
 	 * compression */
@@ -1537,6 +1547,27 @@ lzx_record_item_list(struct lzx_compressor *c, u32 block_size, bool is_16_bit)
  * one step ahead, with the exception of special consideration for "gap
  * matches".
  */
+#if defined(__SSE2__) && defined(_WIN32)
+/* Four independent edges. Flip the sign bit for unsigned ordering, including
+ * infinity and the initial wrapped cost. Select cost and item together. */
+static forceinline void
+v6_edges(struct lzx_optimum_node *dst,const u16 *prices,u32 base,u32 item,int ties)
+{
+    __m128i a=_mm_loadu_si128((const __m128i *)dst);
+    __m128i b=_mm_loadu_si128((const __m128i *)(dst+2));
+    __m128i old=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a),_mm_castsi128_ps(b),_MM_SHUFFLE(2,0,2,0)));
+    __m128i x=_mm_loadl_epi64((const __m128i *)prices);
+    __m128i cost=_mm_add_epi32(_mm_set1_epi32(base),_mm_unpacklo_epi16(x,_mm_setzero_si128()));
+    __m128i tag=_mm_add_epi32(_mm_set1_epi32(item),_mm_setr_epi32(0,1,2,3));
+    __m128i sign=_mm_set1_epi32((int)0x80000000u);
+    __m128i mask=_mm_cmpgt_epi32(_mm_xor_si128(old,sign),_mm_xor_si128(cost,sign));
+    if(ties) mask=_mm_or_si128(mask,_mm_cmpeq_epi32(old,cost));
+    __m128i lo=_mm_unpacklo_epi32(mask,mask), hi=_mm_unpackhi_epi32(mask,mask);
+    _mm_storeu_si128((__m128i *)dst,_mm_or_si128(_mm_andnot_si128(lo,a),_mm_and_si128(lo,_mm_unpacklo_epi32(cost,tag))));
+    _mm_storeu_si128((__m128i *)(dst+2),_mm_or_si128(_mm_andnot_si128(hi,b),_mm_and_si128(hi,_mm_unpackhi_epi32(cost,tag))));
+}
+#endif
+
 static forceinline struct lzx_lru_queue
 lzx_find_min_cost_path(struct lzx_compressor * const restrict c,
 		       const u8 * const restrict block_begin,
@@ -1638,7 +1669,16 @@ lzx_find_min_cost_path(struct lzx_compressor * const restrict c,
 			if (load_u16_unaligned(matchptr) != load_u16_unaligned(in_next))
 				goto rep0_done;
 			STATIC_ASSERT(LZX_MIN_MATCH_LEN == 2);
-			do {
+#if defined(__SSE2__) && defined(_WIN32)
+            if(c->vector_parse && max_len>=8 && load_u16_unaligned(in_next+2)==load_u16_unaligned(matchptr+2)){
+                unsigned rep= lz_extend(in_next,matchptr,4,max_len);
+                for(;next_len+3<=rep;next_len+=4)
+                    v6_edges(cur_node+next_len,&c->costs.match_cost[0][next_len-2],cur_node->cost,next_len,1);
+                if(next_len>max_len){cache_ptr=end_matches;goto done_matches;}
+                if(next_len>rep) goto rep0_done;
+            }
+#endif
+            do {
 				u32 cost = cur_node->cost +
 					   c->costs.match_cost[0][
 							next_len - LZX_MIN_MATCH_LEN];
@@ -1724,8 +1764,22 @@ lzx_find_min_cost_path(struct lzx_compressor * const restrict c,
 					base_cost += c->costs.aligned[adjusted_offset &
 								      LZX_ALIGNED_OFFSET_BITMASK];
 			#endif
-				do {
-					cost = base_cost +
+#if defined(__SSE2__) && defined(_WIN32)
+                /* Leave the last edge scalar for gap-match costing. */
+                if(c->vector_parse && !c->fast_parse)
+                    for(;next_len+4<=cache_ptr->length;next_len+=4)
+                        v6_edges(cur_node+next_len,&c->costs.match_cost[offset_slot][next_len-2],
+                                 base_cost,(adjusted_offset<<OPTIMUM_OFFSET_SHIFT)|next_len,0);
+#endif
+                do {
+                    /* Optional bounded search. Always cost the longest edge
+                     * for the gap parser, even after a losing prefix. */
+                    if(c->fast_parse && next_len >= 8 &&
+                       next_len + 8 < cache_ptr->length &&
+                       base_cost + c->costs.match_cost[offset_slot][next_len-2]
+                           >= (cur_node + next_len)->cost)
+                        next_len = cache_ptr->length;
+                    cost = base_cost +
 					       c->costs.match_cost[offset_slot][
 								next_len - LZX_MIN_MATCH_LEN];
 					if (cost < (cur_node + next_len)->cost) {
@@ -2115,7 +2169,8 @@ lzx_optimize_and_flush_block(struct lzx_compressor * const restrict c,
 			     const struct lzx_lru_queue initial_queue,
 			     bool is_16_bit)
 {
-	unsigned num_passes_remaining = c->num_optim_passes;
+	unsigned long long start = c->metrics.enabled ? wgpu_now() : 0;
+    unsigned num_passes_remaining = c->num_optim_passes;
 	struct lzx_lru_queue new_queue;
 	u32 seq_idx;
 
@@ -2139,7 +2194,13 @@ lzx_optimize_and_flush_block(struct lzx_compressor * const restrict c,
 	/* Done optimizing.  Generate the sequence list and flush the block. */
 	lzx_reset_symbol_frequencies(c);
 	seq_idx = lzx_record_item_list(c, block_size, is_16_bit);
-	lzx_flush_block(c, os, block_begin, block_size, seq_idx);
+	if (c->metrics.enabled) {
+        unsigned long long now = wgpu_now();
+        c->metrics.parse += now-start;
+        start = now;
+    }
+    lzx_flush_block(c, os, block_begin, block_size, seq_idx);
+    if (c->metrics.enabled) c->metrics.encode += wgpu_now()-start;
 	return new_queue;
 }
 
@@ -2170,7 +2231,19 @@ lzx_compress_near_optimal(struct lzx_compressor * restrict c,
 	struct lzx_lru_queue queue = LZX_QUEUE_INITIALIZER;
 
 	/* Initialize the matchfinder. */
-	CALL_BT_MF(is_16_bit, c, bt_matchfinder_init);
+	if (c->gpu_id && in_nbytes >= 4096 && in_nbytes <= 32768)
+        c->gpu_eligible++;
+    const unsigned char *gpu_matches = wgpu_find(c->gpu, in_begin, in_nbytes, c->max_search_depth);
+    int quality=gpu_matches ? wgpu_quality(c->gpu) : 0;
+    const int packed=gpu_matches ? wgpu_packed(c->gpu) : 0;
+    unsigned covered_until=0;
+    c->fast_parse=gpu_matches && c->fast_enabled;
+    c->vector_parse=gpu_matches && c->metrics.vector;
+    if (quality) memset(c->bt_mf_16.hash2_tab,0,sizeof(c->bt_mf_16.hash2_tab));
+    const int exhaustive = wgpu_exhaustive(c->gpu);
+    unsigned long long cache_start = c->metrics.enabled ? wgpu_now() : 0;
+    if (!gpu_matches)
+        CALL_BT_MF(is_16_bit, c, bt_matchfinder_init);
 
 	do {
 		/* Starting a new block */
@@ -2209,7 +2282,79 @@ lzx_compress_near_optimal(struct lzx_compressor * restrict c,
 				struct lz_match *lz_matchptr;
 				u32 best_len;
 
-				lz_matchptr = CALL_BT_MF(is_16_bit, c,
+				if (gpu_matches) {
+                    unsigned i = (unsigned)(in_next - in_begin);
+                    unsigned code = packed ? 0 : gpu_matches[2*WGPU_CAP+i];
+                    unsigned off = gpu_matches[2*i] | ((unsigned)gpu_matches[2*i+1]<<8);
+                    if(packed && off){
+                        /* The device selected an offset, not an encoded length.
+                         * Recover the full prefix without trusting GPU bounds. */
+                        unsigned limit=min((unsigned)(in_nbytes-i),LZX_MAX_MATCH_LEN);
+                        if(off>i || limit<3 || memcmp(in_next,in_next-off,3)){
+                            wgpu_reject(c->gpu,i);
+                            c->metrics.retry=1;
+                            return;
+                        }
+                        code=lz_extend(in_next,in_next-off,3,limit)-2;
+                    }
+                    lz_matchptr = cache_ptr + 1;
+                    best_len = 0;
+                    unsigned alt=0;
+                    if(quality==2){
+                        const u8 *p=gpu_matches+(packed ? 2*WGPU_CAP : WGPU_RESULT)+2*i;
+                        alt=p[0]|((unsigned)p[1]<<8);
+                    }
+                    /* Match V5's CPU two-byte lookup, including position zero.
+                     * Keep increasing lengths with the nearest useful distance. */
+                    if(quality && i>=covered_until){
+                        u32 seq=load_u16_unaligned(in_next);
+                        u32 h=lz_hash(seq,BT_MATCHFINDER_HASH2_ORDER);
+                        unsigned prior=c->bt_mf_16.hash2_tab[h];
+                        c->bt_mf_16.hash2_tab[h]=(u16)i;
+                        unsigned dist=i-prior;
+                        if(i && (!off || dist < (alt ? alt : off)) &&
+                           seq==load_u16_unaligned(in_begin+prior)){
+                            /* Adaptive Compact: a closer short candidate can
+                             * also provide a cheaper prefix of the main hit. */
+                            /* Only spend an extra extension on a materially
+                             * cheaper distance and a substantial main match. */
+                            if(packed==32 && code>=6 && dist<=off/4 &&
+                               in_next[2]==in_begin[prior+2])
+                                alt=dist;
+                            lz_matchptr->length=2;
+                            lz_matchptr->offset=dist;
+                            lz_matchptr++;
+                            c->metrics.short_hits++;
+                            best_len=2;
+                        }
+                    }
+                    if (code || off || alt) {
+                        unsigned len = code + 2; /* 3..257 for nonzero code */
+                        if (unlikely(!code || !off || off > i || len > in_nbytes-i ||
+                                     (alt && (alt>=off || memcmp(in_next,in_next-alt,3))) ||
+                                     (!packed && !exhaustive && memcmp(in_next,in_next-off,len)))) {
+                            wgpu_reject(c->gpu,i);
+                            c->metrics.retry = 1;
+                            return;
+                        }
+                        if(alt && len>3){
+                            unsigned shorter=lz_extend(in_next,in_next-alt,3,len);
+                            if(shorter<len){
+                                lz_matchptr->length=shorter;
+                                lz_matchptr->offset=alt;
+                                lz_matchptr++;
+                                c->metrics.alternatives++;
+                            }
+                        }
+                        c->metrics.used++;
+                        best_len = min(len, max_len);
+                        if(packed==16) covered_until=i+best_len;
+                        lz_matchptr->length = best_len;
+                        lz_matchptr->offset = off;
+                        lz_matchptr++;
+                    }
+                } else
+                    lz_matchptr = CALL_BT_MF(is_16_bit, c,
 							 bt_matchfinder_get_matches,
 							 in_begin,
 							 in_next - in_begin,
@@ -2271,7 +2416,12 @@ lzx_compress_near_optimal(struct lzx_compressor * restrict c,
 					next_search_pos = in_next + best_len;
 			} else {
 				/* Don't search for matches at this position. */
-				CALL_BT_MF(is_16_bit, c,
+                if(quality){
+                    unsigned h=lz_hash(load_u16_unaligned(in_next),BT_MATCHFINDER_HASH2_ORDER);
+                    c->bt_mf_16.hash2_tab[h]=(u16)(in_next-in_begin);
+                }
+				if (!gpu_matches)
+				    CALL_BT_MF(is_16_bit, c,
 					   bt_matchfinder_skip_byte,
 					   in_begin,
 					   in_next - in_begin,
@@ -2332,10 +2482,13 @@ lzx_compress_near_optimal(struct lzx_compressor * restrict c,
 	end_block:
 		/* We've decided on a block boundary and cached matches.  Now
 		 * choose a match/literal sequence and flush the block. */
-		queue = lzx_optimize_and_flush_block(c, os, in_block_begin,
+		if (c->metrics.enabled)
+            c->metrics.cache += wgpu_now()-cache_start;
+        queue = lzx_optimize_and_flush_block(c, os, in_block_begin,
 						     in_next - in_block_begin,
 						     queue, is_16_bit);
-	} while (in_next != in_end);
+        if (c->metrics.enabled) cache_start = wgpu_now();
+    } while (in_next != in_end);
 }
 
 static void
@@ -2837,6 +2990,15 @@ lzx_create_compressor(size_t max_bufsize, unsigned compression_level,
 	c->window_order = window_order;
 	c->num_main_syms = lzx_get_num_main_syms(window_order);
 	c->destructive = destructive;
+	c->gpu = NULL;
+    c->gpu_id = 0;
+    memset(&c->metrics,0,sizeof(c->metrics));
+    c->metrics.enabled=wgpu_metrics_enabled();
+    c->metrics.vector=wgpu_vector();
+    c->vector_parse=0;
+    c->fast_enabled=wgpu_fast();
+    c->fast_parse=0;
+    c->gpu_eligible = 0;
 
 	/* Allocate the buffer for preprocessed data if needed. */
 	if (!c->destructive) {
@@ -2865,6 +3027,7 @@ lzx_create_compressor(size_t max_bufsize, unsigned compression_level,
 	} else {
 
 		/* Normal / high compression: Use near-optimal parsing. */
+		/* Create GPU queues after setting search depth. */
 		if (lzx_is_16_bit(max_bufsize))
 			c->impl = lzx_compress_near_optimal_16;
 		else
@@ -2888,6 +3051,8 @@ lzx_create_compressor(size_t max_bufsize, unsigned compression_level,
 
 		/* max_search_depth must be at least 1. */
 		c->max_search_depth = max(c->max_search_depth, 1);
+        if (max_bufsize == 32768)
+            c->gpu = wgpu_create(c->max_search_depth, &c->gpu_id);
 	}
 
 	/* Prepare the offset => offset slot mapping. */
@@ -2915,18 +3080,21 @@ lzx_compress(const void *restrict in, size_t in_nbytes,
 	if (in_nbytes < 64)
 		return 0;
 
-	/* If the compressor is in "destructive" mode, then we can directly
-	 * preprocess the input data.  Otherwise, we need to copy it into an
-	 * internal buffer first. */
-	if (!c->destructive) {
-		memcpy(c->in_buffer, in, in_nbytes);
-		in = c->in_buffer;
-	}
+	/* Reuse the exact bytes searched by the GPU. If staging failed, keep
+     * the original destructive-buffer behavior and CPU fallback. */
+    const u8 *prepared = wgpu_input(c->gpu, in_nbytes);
+    if (prepared) {
+        in = prepared;
+    } else {
+        if (!c->destructive) {
+            memcpy(c->in_buffer, in, in_nbytes);
+            in = c->in_buffer;
+        }
+        lzx_preprocess((void *)in, in_nbytes);
+    }
 
-	/* Preprocess the input data. */
-	lzx_preprocess((void *)in, in_nbytes);
-
-	/* Initially, the previous Huffman codeword lengths are all zeroes. */
+retry_prepared_chunk:
+    /* Initially, the previous Huffman codeword lengths are all zeroes. */
 	c->codes_index = 0;
 	memset(&c->codes[1].lens, 0, sizeof(struct lzx_lens));
 
@@ -2935,6 +3103,13 @@ lzx_compress(const void *restrict in, size_t in_nbytes,
 
 	/* Call the compression level-specific compress() function. */
 	(*c->impl)(c, in, in_nbytes, &os);
+    if (unlikely(c->metrics.retry)) {
+        /* GPU is disabled for this worker. Reset all bitstream and code
+         * state, keeping the already preprocessed chunk intact. */
+        c->metrics.retry = 0;
+        c->gpu_eligible--;
+        goto retry_prepared_chunk;
+    }
 
 	/* Flush the output bitstream. */
 	result = lzx_flush_output(&os);
@@ -2942,7 +3117,7 @@ lzx_compress(const void *restrict in, size_t in_nbytes,
 	/* If the data did not compress to less than its original size and we
 	 * preprocessed the original buffer, then postprocess it to restore it
 	 * to its original state. */
-	if (result == 0 && c->destructive)
+	if (result == 0 && c->destructive && !prepared)
 		lzx_postprocess((void *)in, in_nbytes);
 
 	/* Return the number of compressed bytes, or 0 if the input did not
@@ -2958,6 +3133,9 @@ lzx_free_compressor(void *_c)
 
 	if (!c->destructive)
 		FREE(c->in_buffer);
+	wgpu_metrics_log(&c->metrics);
+    wgpu_report(c->gpu, c->gpu_id, c->gpu_eligible);
+    wgpu_destroy(c->gpu);
 	FREE(c);
 }
 
@@ -2967,3 +3145,10 @@ const struct compressor_ops lzx_compressor_ops = {
 	.compress	    = lzx_compress,
 	.free_compressor    = lzx_free_compressor,
 };
+
+#ifdef _WIN32
+struct gpu_search *wgpu_from_lzx(void *ptr)
+{
+    return ((struct lzx_compressor *)ptr)->gpu;
+}
+#endif
