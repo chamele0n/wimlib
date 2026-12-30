@@ -6,6 +6,47 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## V7.9 — Experimental Windows preview
+
+- Compare concurrent CPU and GPU verification against estimated CPU time
+  over sampled windows. Rotate through size classes and keep independent
+  resource checks out of order. Report selection and device timing failures.
+- Keep CPU worker and GPU queue controls separate. Start cold at one lane,
+  allow a guarded warm start, and detect persistent NVML saturation over
+  rolling samples. Use four integrity pipeline workers by default on Windows.
+- Enable automatic verification with Windows verify --gpu and -GpuPreset.
+  Measure source checks separately for CPU and GPU workflows. Cache qualified
+  decisions for 24 hours in Test-RealWim with separate source and output keys.
+- Add Test-WimCompatibility.ps1 and ISO script verification modes with CSV
+  logs. DISM continues to service Windows packages.
+- V7.8 reference on the patched Server 2019 image, three trials each.
+  Median verification took 19.169 s at depth one and 18.900 s with adaptive
+  settings. The full GPU workflow took 93.723 s versus 123.357 s on CPU.
+  Both included the same CPU source check.
+- Checked locally with scheduler, pressure, integrity, OpenCL and PowerShell
+  harnesses including simulated WIM and ISO runs. V7.9 full Windows build,
+  real WIM timings and boot tests remain pending.
+
+## V7.8 — Experimental Windows preview
+
+- Dispatch independent size-grouped resources to multiple OpenCL queues
+  sharing one program. Check each result against its resource digest as
+  soon as the caller retires it. Track sequence inversions, peak depth
+  and CPU work taken from the unsubmitted queue.
+- Adapt depth from one to a default ceiling of four, optionally eight.
+  Pace the group together and release excess buffers after draining.
+  Supplement PDH with sustained NVIDIA saturation readings via NVML.
+- Keep CPU verification as the default. Cache strong verified CPU probe
+  wins for up to a day in Test-RealWim. Use -NoProfileCache to recalibrate.
+- Add optional -PipelineIntegrity for concurrent independent table jobs
+  with ordered output, including cleanup on cancellation and read failure.
+- Enable GPU ranking and parsing with Windows --gpu. Add -GpuPreset to
+  the benchmark. Retain the separate advanced switches, CPU-only mode
+  and V7.7 PerfMon registration.
+- V7.7 patched-image reference medians were 77.950 s CPU export and
+  51.610 s GPU export. All three automatic runs selected CPU verification.
+  V7.8 real WIM and RTX measurements are pending.
+
 ## V7.7 — Experimental Windows preview
 
 - Overlap one OpenCL verification batch with independent CPU streams.

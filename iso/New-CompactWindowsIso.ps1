@@ -32,6 +32,11 @@
     Compact (default), Dense or experimental Tile (Short only).
 .PARAMETER V7Backend
     OpenCL (default) or CUDA with the optional plugin.
+.PARAMETER V7Verify
+    With -WimlibV7Path verify source and candidate WIMs using Auto (default),
+    CPU, Resident or CrossCheck. GPU verification requires V7.9 OpenCL.
+.PARAMETER PipelineIntegrity
+    Overlap integrity table reads and digest jobs. Defaults to enabled.
 .PARAMETER V7ParallelDecode
     Try four CPU lanes for full 32 KiB LZX resources.
 .PARAMETER V7Device
@@ -146,7 +151,7 @@ param(
     [Parameter(ParameterSetName='Filter')]
     [Parameter(ParameterSetName='Rebuild')]
     [Parameter(ParameterSetName='Folder')]
-    [ValidateRange(1,64)][int]$V7Threads = 12,
+    [ValidateRange(1,64)][int]$V7Threads = [math]::Min(20,[Environment]::ProcessorCount),
 
     [Parameter(ParameterSetName='Patch')]
     [Parameter(ParameterSetName='Filter')]
@@ -179,7 +184,11 @@ param(
     [ValidateRange(0,1024)][int]$ReserveRamGB=0,
     [ValidateRange(0,1024)][int]$ReserveVramGB=0,
     [ValidateRange(1,8)][int]$DecodeThreads=4,
-    [ValidateRange(1,8)][int]$VerifyThreads=4,
+    [ValidateRange(1,8)][int]$VerifyThreads=8,
+    [ValidateSet('Auto','CPU','Resident','CrossCheck')][string]$V7Verify='Auto',
+    [ValidateSet(1,2,4,8)][int]$VerifyQueueDepth=8,
+    [ValidateRange(10,90)][int]$VerifyDutyPercent=70,
+    [switch]$PipelineIntegrity=$true,
     [ValidateSet('64','128','256')][int]$TileSize=128,
     [ValidateRange(0,100)][int]$TileThreshold=35,
     [switch]$NoProfileCache,
@@ -195,7 +204,7 @@ param(
     [Parameter(ParameterSetName='Filter')]
     [Parameter(ParameterSetName='Rebuild')]
     [Parameter(ParameterSetName='Folder')]
-    [switch]$V7ParallelDecode,
+    [switch]$V7ParallelDecode=$true,
 
     [Parameter(ParameterSetName='Patch')]
     [Parameter(ParameterSetName='Filter')]
@@ -537,12 +546,38 @@ function Invoke-V7Process {
             if ($key -like 'WIMLIB_GPU*') { $vars.Remove($key) }
         }
         $vars['WIMLIB_GPU'] = '0'
+        $vars['WIMLIB_GPU_PIPE_INTEGRITY']="$([int][bool]$PipelineIntegrity)"
+        $vars['WIMLIB_GPU_INTEGRITY_THREADS']='4'
+        $vars['WIMLIB_GPU_DECODE_BATCH']='64'
+        if($Options[0] -eq 'verify'){
+            $vars['WIMLIB_GPU_METRICS']='1'
+            $vars['WIMLIB_GPU_DEVICE']=$V7Device
+            $vars['WIMLIB_GPU_READ_AHEAD']="$([int][bool]$V7ParallelDecode)"
+            $vars['WIMLIB_GPU_OVERLAP']="$([int][bool]$V7ParallelDecode)"
+            $vars['WIMLIB_GPU_VERIFY_AUTO']="$([int][bool]$V7ParallelDecode)"
+            if($V7Verify -ne 'CPU'){
+                $vars['WIMLIB_GPU_RESIDENT']='1'
+                $vars['WIMLIB_GPU_VERIFY_CHOOSE']="$([int]($V7Verify -eq 'Auto'))"
+                $vars['WIMLIB_GPU_CROSSCHECK']="$([int]($V7Verify -eq 'CrossCheck'))"
+                $vars['WIMLIB_GPU_VERIFY_QUEUES']="$VerifyQueueDepth"
+                $vars['WIMLIB_GPU_VERIFY_DUTY']="$VerifyDutyPercent"
+                $vars['WIMLIB_GPU_NVML']="$([int](!$DisableNvml))"
+            }
+            foreach($k in 'MAX_CPU','MAX_GPU','MAX_RAM','MAX_VRAM','GPU_SAMPLES','RAM_SAMPLES','VRAM_SAMPLES'){
+                $vars["WIMLIB_GPU_$k"]=[string]$policy.Vars[$k]
+            }
+            if(!$MaxGpuPercent -and $Profile -eq 'Manual'){$vars['WIMLIB_GPU_MAX_GPU']='85'}
+        }
         if($V7ParallelDecode){
             $vars['WIMLIB_GPU_PARALLEL_DECODE']='1'
             $vars['WIMLIB_GPU_DECODERS']=if($Accelerate){"$DecodeThreads"}else{"$VerifyThreads"}
         }
         if ($Accelerate) {
             $script:runCache=Set-WimPolicy $vars $policy "iso-$V7Layout-$V7Quality" $V7Threads
+            if($V7Layout -eq 'Compact' -and $V7Quality -eq 'Short' -and $V7Backend -eq 'OpenCL'){
+                $vars['WIMLIB_GPU_RANK']='1'
+                $vars['WIMLIB_GPU_PARSE']='1'
+            }
             $vars['WIMLIB_GPU_LAYOUT']=$V7Layout
             $vars['WIMLIB_GPU_BACKEND']=$V7Backend
             $vars['WIMLIB_GPU'] = '1'
@@ -565,6 +600,15 @@ function Invoke-V7Process {
         $diag = $stderr.Result.Replace([string][char]0,'')
         [IO.File]::WriteAllText("$base.err", $diag)
         if ($p.ExitCode -ne 0) { throw "V7 $Label failed (exit $($p.ExitCode)). See $base.err" }
+        if($Options[0] -eq 'verify'){
+            $choice=if($diag -match '\[resident-choice\] mode=(\w+)'){$Matches[1]}else{'CPU'}
+            if($V7Verify -eq 'CrossCheck' -and $choice -ne 'crosscheck'){throw "GPU cross-check unconfirmed. See $base.err"}
+            if($V7Verify -ne 'CPU' -and $choice -in 'CPU','fallback','unavailable'){
+                Write-Step "V7 $Label finished with CPU verification. See $base.err for details."
+            }
+            [pscustomobject]@{Step=$Label;Requested=$V7Verify;Choice=$choice;Seconds=[math]::Round($timer.Elapsed.TotalSeconds,3)} |
+                Export-Csv -LiteralPath (Join-Path $Logs 'WimVerification.csv') -Append -NoTypeInformation -Encoding UTF8
+        }
         [pscustomobject]@{ Seconds = $timer.Elapsed.TotalSeconds; Diagnostics = $diag }
     }
     finally {
@@ -765,6 +809,10 @@ Import-Module Storage -ErrorAction Stop
 
 if ($WimlibV7Path) {
     . "$PSScriptRoot\..\WimAdaptive.ps1"
+    if($V7Backend -eq 'CUDA'){
+        if($PSBoundParameters.ContainsKey('V7Verify') -and $V7Verify -ne 'CPU'){throw 'V7 GPU verification requires OpenCL.'}
+        $V7Verify='CPU'
+    }
     $policy=New-WimPolicy $PSBoundParameters $V7Threads $V7Device $V7Backend
     if($policy.Enabled){
         $V7Threads=$policy.Ceiling
@@ -782,7 +830,7 @@ if ($WimlibV7Path) {
     $V7Quality = @{Short='Short'; Paired='Paired'; Legacy='Legacy'}[$V7Quality]
 }
 elseif ($Adaptive -or $Profile -ne 'Manual'){throw 'Adaptive ISO export requires -WimlibV7Path.'}
-elseif ($PSBoundParameters.Keys -match '^(V7Quality|V7Device|V7Threads|V7Layout|V7Backend|V7ParallelDecode|ForceV7Output)$') {
+elseif ($PSBoundParameters.Keys -match '^(V7Quality|V7Device|V7Threads|V7Layout|V7Backend|V7ParallelDecode|V7Verify|VerifyQueueDepth|VerifyDutyPercent|PipelineIntegrity|ForceV7Output)$') {
     throw 'V7 options require -WimlibV7Path.'
 }
 
@@ -939,6 +987,10 @@ try {
     if ($ListIndexes) {
         $images | Select-Object ImageIndex, ImageName, ImageDescription, ImageSize
         return
+    }
+    if($WimlibV7Path){
+        Write-Step "Verifying the source WIM with V7 ($V7Verify)."
+        $null=Invoke-V7Process source-verify @('verify',$sourceWim) $logRoot
     }
     if (!$efiOverride -and !(Test-Path -LiteralPath (Join-Path $isoRoot $efiRelative) -PathType Leaf)) {
         if ($UefiNoPrompt) { throw "Missing $efiRelative. Supply -UefiNoPromptPath from matching trusted x64 deployment media or ADK." }

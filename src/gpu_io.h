@@ -5,10 +5,15 @@
 #define RES_BYTES (16u*1024u*1024u)
 #define RES_LIMIT (1024u*1024u)
 struct resident76;
+struct decode_lanes;
 unsigned long long wgpu_now(void);
 unsigned resident_limit(void);
 unsigned resident_capacity(struct resident76 *);
-void resident_pace(struct resident76 *);
+struct resident76 *resident_lane(struct resident76 *);
+unsigned resident_depth(struct resident76 *);
+unsigned resident_duty(struct resident76 *);
+void resident_pause(unsigned);
+int wgpu_team_ready(struct decode_lanes *);
 struct resident_batch {
     unsigned chunks,streams,bytes,output;
     unsigned desc[RES_COUNT][4], ranges[RES_COUNT][2];
@@ -17,7 +22,8 @@ struct resident_batch {
 struct resident76 *resident_open(void);
 int resident_run(struct resident76 *,struct resident_batch *);
 void resident_close(struct resident76 *);
-struct decode_lanes;
+void wgpu_team_watch(struct decode_lanes *);
+void wgpu_wait_any(struct decode_lanes **,unsigned);
 struct decode_lanes *wgpu_team_create(void);
 void wgpu_team_start(struct decode_lanes *,void (*)(void *,unsigned),void *,unsigned,int);
 void wgpu_team_wait(struct decode_lanes *);

@@ -68,49 +68,60 @@ struct resident76 *resident_open(void){return (struct resident76 *)&jobs;}
 void resident_close(struct resident76 *g){assert(!waiting);}
 unsigned resident_limit(void){return 262144;}
 unsigned resident_capacity(struct resident76 *g){return 2;}
-void resident_pace(struct resident76 *g){}
-struct decode_lanes *wgpu_team_create(void){return (struct decode_lanes *)&jobs;}
+struct decode_lanes {int busy,delay;};
+struct resident76 *resident_lane(struct resident76 *p){return (struct resident76 *)&reads;}
+unsigned resident_depth(struct resident76 *g){return scenario>=9?4:1;}
+unsigned resident_duty(struct resident76 *g){return 80;}
+void resident_pause(unsigned ms){ticks+=ms;}
+void wgpu_team_watch(struct decode_lanes *t){assert(t);}
+void wgpu_wait_any(struct decode_lanes **teams,unsigned n){assert(n && teams[0]);ticks++;}
+struct decode_lanes *wgpu_team_create(void){return calloc(1,sizeof(struct decode_lanes));}
 void wgpu_team_start(struct decode_lanes *t,void (*fn)(void *,unsigned),void *p,unsigned n,int bg)
-{assert(!waiting);waiting=1;fn(p,0);}
-void wgpu_team_wait(struct decode_lanes *t){assert(waiting);waiting=0;}
-void wgpu_team_free(struct decode_lanes *t){assert(!waiting);}
+{assert(!t->busy);t->busy=1;t->delay=scenario>=9 && jobs==0?8:0;waiting++;fn(p,0);}
+int wgpu_team_ready(struct decode_lanes *t){return t->delay--<=0;}
+void wgpu_team_wait(struct decode_lanes *t){assert(t->busy);t->busy=0;waiting--;}
+void wgpu_team_free(struct decode_lanes *t){assert(!t->busy);free(t);}
 int resident_run(struct resident76 *g,struct resident_batch *b)
 {
     jobs++;
     ticks+=scenario==3?100:10;
     memset(b->ok,1,b->chunks);
     if(scenario==4)b->ok[0]=0;
-    if(scenario==5)b->hashes[0][0]=1;
+    if(scenario==5 || (scenario==10 && jobs==2))b->hashes[0][0]=1;
     return scenario==2 && jobs==2;
 }
 #include "../src/verify_resident.h"
 int main(void)
 {
     _putenv("WIMLIB_GPU_RESIDENT=1");
-    for(scenario=0;scenario<=8;scenario++){
-        _putenv(scenario==1?"WIMLIB_GPU_CROSSCHECK=1":"WIMLIB_GPU_CROSSCHECK=0");
-        _putenv(scenario==3 || scenario==8?"WIMLIB_GPU_VERIFY_CHOOSE=1":"WIMLIB_GPU_VERIFY_CHOOSE=0");
+    for(scenario=0;scenario<=12;scenario++){
+        _putenv(scenario==1 || scenario==9?"WIMLIB_GPU_CROSSCHECK=1":"WIMLIB_GPU_CROSSCHECK=0");
+        _putenv(scenario==3 || scenario==8 || scenario>=11?"WIMLIB_GPU_VERIFY_CHOOSE=1":"WIMLIB_GPU_VERIFY_CHOOSE=0");
+        _putenv(scenario==12?"WIMLIB_GPU_VERIFY_WARM=1":"WIMLIB_GPU_VERIFY_WARM=0");
         jobs=reads=0;
         LIST_HEAD(list);
         struct file f={0};
         struct wim_resource_descriptor r={0,32,2,32768,3,32,0,&f};
         struct wim_resource_descriptor cpu=r;cpu.flags=0;
-        struct blob_descriptor b[12]={0};
-        struct progress progress={{384}};
+        int count=scenario==3 || scenario==8?82:12;
+        struct blob_descriptor b[82]={0};
+        struct progress progress={{(unsigned)count*32}};
         struct verify_blob_list_ctx ctx={&progress};
-        for(int i=0;i<12;i++){
+        for(int i=0;i<count;i++){
             b[i].blob_location=1;
-            b[i].size=32;b[i].rdesc=i<10?&r:&cpu;
+            b[i].size=32;b[i].rdesc=i<count-2?&r:&cpu;
             list_add_tail(&b[i].extraction_list,&list);
         }
         int rc=verify_resident76(&list,&ctx);
-        if(scenario==5){assert(rc==4);continue;}
+        if(scenario==5 || scenario==10){assert(rc==4);continue;}
         if(scenario==6){assert(rc==9);continue;}
         assert(!rc && !cpu77(&list,&ctx));
-        for(int i=0;i<12;i++)assert(b[i].visits==1);
-        int expected[]={2,12,10,12,7,0,0,12,8};
+        for(int i=0;i<count;i++)assert(b[i].visits==1);
+        int expected[]={2,12,10,34,7,0,0,12,8,12,0,8,2};
         assert(reads==expected[scenario]);
-        if(scenario==3)assert(jobs==3);
+        if(scenario==3)assert(jobs==27);
+        if(scenario==8)assert(jobs==40);
+        if(scenario>=11)assert(jobs==5);
     }
     puts("Verification scheduling and fallback passed.");
     return 0;

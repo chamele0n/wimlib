@@ -164,8 +164,9 @@ struct resident76 {
     struct runtime *r;
     cl_command_queue queue;
     struct verify_meter *meter;
+    struct resident76 *parent;
     unsigned duty;
-    unsigned long long next,decode_ns,hash_ns,copy_ns,missing;
+    unsigned long long decode_ns,hash_ns,copy_ns,missing;
     cl_kernel decode, digest;
     cl_mem src, dst, desc, ranges, hashes, ok;
     unsigned long long uploaded, downloaded, processed, batches, skipped;
@@ -174,13 +175,20 @@ struct resident76 {
 void resident_close(struct resident76 *g)
 {
     if(!g)return;
+    if(g->parent){
+        struct resident76 *p=g->parent;
+        p->decode_ns+=g->decode_ns;p->hash_ns+=g->hash_ns;p->copy_ns+=g->copy_ns;
+        p->missing+=g->missing;p->batches+=g->batches;p->processed+=g->processed;
+        p->uploaded+=g->uploaded;p->downloaded+=g->downloaded;p->skipped+=g->skipped;
+    }else{
     verify_meter_close(g->meter);
     LIVE_SET(LV_DUTY,0);
     fwprintf(stderr,L"[resident-profile] gpuDecodeNs=%llu gpuHashNs=%llu gpuTransferNs=%llu missing=%llu\n",
         g->decode_ns,g->hash_ns,g->copy_ns,g->missing);
-    struct runtime *r=g->r;
     fwprintf(stderr,L"[resident] batches=%llu decoded=%llu uploaded=%llu downloaded=%llu retried=%llu\n",
         g->batches,g->processed,g->uploaded,g->downloaded,g->skipped);
+    }
+    struct runtime *r=g->r;
     if(r){
         if(g->queue)r->clFinish(g->queue);
         cl_mem all[]={g->src,g->dst,g->desc,g->ranges,g->hashes,g->ok};
@@ -188,17 +196,18 @@ void resident_close(struct resident76 *g)
         if(g->decode)r->clReleaseKernel(g->decode);
         if(g->digest)r->clReleaseKernel(g->digest);
         if(g->queue)r->clReleaseCommandQueue(g->queue);
-        drop_runtime(r,0);
+        if(!g->parent)drop_runtime(r,0);
     }
     free(g);
 }
 
-struct resident76 *resident_open(void)
+struct resident76 *resident_lane(struct resident76 *parent)
 {
     if(!flag("WIMLIB_GPU_RESIDENT"))return NULL;
     struct resident76 *g=calloc(1,sizeof(*g));
     if(!g)return NULL;
-    struct runtime *r=g->r=make_runtime(0,resident_source);
+    g->parent=parent;
+    struct runtime *r=g->r=parent?parent->r:make_runtime(0,resident_source);
     cl_int err=0;
     if(!r || r->max_alloc<RES_BYTES || r->total<4*RES_BYTES)goto fail;
 #define OPEN76(field,call) do {g->field=(call);if(cl_failed(0,#field,err)||!g->field)goto fail;}while(0)
@@ -211,6 +220,7 @@ struct resident76 *resident_open(void)
     BUF76(ok,RES_COUNT);BUF76(hashes,20*RES_COUNT);
 #undef BUF76
 #undef OPEN76
+    if(parent)return g;
     struct gpu_search hint={0};
     hint.rt=r;
     live_adapter(&hint);
@@ -218,11 +228,13 @@ struct resident76 *resident_open(void)
     if(!g->meter)goto fail;
     return g;
 fail:
-    fwprintf(stderr,L"[resident] initialization failed, CPU verification\n");
+    if(parent)fwprintf(stderr,L"[resident] extra queue unavailable, limiting depth\n");
+    else fwprintf(stderr,L"[resident] initialization failed, CPU verification\n");
     resident_close(g);
     return NULL;
 }
 
+struct resident76 *resident_open(void){return resident_lane(NULL);}
 unsigned resident_limit(void)
 {
     const char *s=getenv("WIMLIB_GPU_RESIDENT_KIB");
@@ -234,11 +246,14 @@ unsigned resident_capacity(struct resident76 *g)
     LIVE_SET(LV_DUTY,g->duty);
     return g->duty<30?128:g->duty<50?256:RES_COUNT;
 }
-void resident_pace(struct resident76 *g)
+unsigned resident_depth(struct resident76 *g)
 {
-    unsigned long long now=wgpu_now();
-    if(g->next>now)Sleep((DWORD)((g->next-now+999999)/1000000));
+    unsigned d=verify_meter_depth(g->meter);
+    while(d>1 && g->r->total<(cl_ulong)d*8*RES_BYTES)d/=2;
+    return d;
 }
+unsigned resident_duty(struct resident76 *g){return g->duty;}
+void resident_pause(unsigned ms){Sleep(ms);}
 /* A single in-order queue links expansion to hashing. Decoded bytes never
  * leave the device. Blocking transfers also bound host pointer lifetimes. */
 int resident_run(struct resident76 *g,struct resident_batch *b)
@@ -258,8 +273,7 @@ int resident_run(struct resident76 *g,struct resident_batch *b)
     cl_event events[7]={0};
     unsigned ev=0;
     int status=-1;
-    unsigned long long start=wgpu_now();
-    LIVE_SET(LV_VQUEUE,1);
+    LIVE_ADD(LV_VQUEUE,1);
 #define RUN76(expr) do{if(cl_failed(0,#expr,(expr)))goto done77;}while(0)
 #define ARG76(kernel,i,field) RUN76(r->clSetKernelArg(g->kernel,i,sizeof(cl_mem),&g->field))
     ARG76(decode,0,src);ARG76(decode,1,desc);ARG76(decode,2,dst);ARG76(decode,3,ok);
@@ -278,18 +292,25 @@ int resident_run(struct resident76 *g,struct resident_batch *b)
     }
     status=0;
 done77:
-    LIVE_SET(LV_VQUEUE,0);
-    unsigned long long end=wgpu_now();
-    if(g->duty)g->next=end+(end-start)*(100-g->duty)/g->duty;
-    for(unsigned i=0;i<ev;i++)if(events[i]){
-        cl_ulong a,btime;
-        if(!status && !r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_START,sizeof(a),&a,NULL) &&
-           !r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_END,sizeof(btime),&btime,NULL) && btime>=a){
+    LIVE_ADD(LV_VQUEUE,-1);
+    for(unsigned i=0;i<ev;i++){
+        static const wchar_t *const stage[]={L"input",L"descriptors",L"ranges",L"decode",L"hash",L"status",L"output"};
+        if(!events[i]){
+            if(g->missing++<4)fwprintf(stderr,L"[resident-event] stage=%ls missingHandle=1\n",stage[i]);
+            continue;
+        }
+        cl_ulong a=0,btime=0;
+        cl_int rc1=r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_START,sizeof(a),&a,NULL);
+        cl_int rc2=r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_END,sizeof(btime),&btime,NULL);
+        if(!status && !rc1 && !rc2 && btime>=a){
             cl_ulong ns=btime-a;
             if(i==3){g->decode_ns+=ns;LIVE_ADD(LV_VDEC,ns);}
             else if(i==4){g->hash_ns+=ns;LIVE_ADD(LV_VHASH,ns);}
             else{g->copy_ns+=ns;LIVE_ADD(LV_VCOPY,ns);}
-        }else g->missing++;
+        }else if(g->missing++<4){
+            fwprintf(stderr,L"[resident-event] stage=%ls run=%d startCode=%d endCode=%d reversed=%d\n",
+                stage[i],status,(int)rc1,(int)rc2,btime<a);
+        }
         r->clReleaseEvent(events[i]);
     }
 #undef PUT76

@@ -4568,7 +4568,7 @@ usage_all(FILE *fp)
 {
 #ifdef _WIN32
     tfprintf(fp,T("Windows LZX compression: --gpu or --cpu-only, optional --adaptive-workers\n"
-                  "Experimental verify: --gpu-verify, --gpu-verify-auto or --gpu-crosscheck\n"));
+                  "Verify: --gpu (automatic), --gpu-verify (forced), --gpu-verify-auto or --gpu-crosscheck\n"));
 #endif
 	tfprintf(fp, T("Usage:\n"));
 	for (int cmd = 0; cmd < CMD_MAX; cmd++) {
@@ -4685,11 +4685,23 @@ main(int argc, tchar **argv)
             argv[out76++]=argv[i];
         }
         argc=out76;argv[argc]=NULL;
+        if(cmd==CMD_VERIFY && gpu76 && !res76){
+            gpu76=0;
+            auto77=res76=1;
+        }
         if((auto77 && (force77 || check76)) || (cpu76 && (gpu76 || res76)) || (res76 && cmd!=CMD_VERIFY) ||
-           (gpu76 && cmd==CMD_VERIFY && !res76)){
+           (gpu76 && cmd==CMD_VERIFY) || (check76 && force77)){
             if(gpu76 && cmd==CMD_VERIFY)fwprintf(stderr,L"Use verify --gpu-verify, --gpu-verify-auto or --gpu-crosscheck.\n");
             fwprintf(stderr,L"Conflicting acceleration flags or invalid GPU verification command.\n");
             return 2;
+        }
+        if(cmd==CMD_VERIFY && (res76 || cpu76 || adapt76)){
+            _putenv_s("WIMLIB_GPU_PARALLEL_DECODE","1");
+            _putenv_s("WIMLIB_GPU_DECODERS","8");
+            _putenv_s("WIMLIB_GPU_DECODE_BATCH","64");
+            _putenv_s("WIMLIB_GPU_OVERLAP","1");
+            _putenv_s("WIMLIB_GPU_READ_AHEAD","1");
+            _putenv_s("WIMLIB_GPU_VERIFY_AUTO",(res76 || adapt76)?"1":"0");
         }
         if(cpu76){
             _putenv_s("WIMLIB_GPU","0");
@@ -4702,6 +4714,11 @@ main(int argc, tchar **argv)
             _putenv_s("WIMLIB_GPU_QUALITY","Short");
             _putenv_s("WIMLIB_GPU_LAYOUT","Compact");
             _putenv_s("WIMLIB_GPU_BACKEND","OpenCL");
+            _putenv_s("WIMLIB_GPU_PARALLEL_DECODE","1");
+            _putenv_s("WIMLIB_GPU_DECODERS","4");
+            _putenv_s("WIMLIB_GPU_DECODE_BATCH","64");
+            _putenv_s("WIMLIB_GPU_RANK","1");
+            _putenv_s("WIMLIB_GPU_PARSE","1");
         }
         if(adapt76){
             _putenv_s("WIMLIB_GPU_ADAPTIVE","1");

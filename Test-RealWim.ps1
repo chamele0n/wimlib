@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.7-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -58,9 +58,13 @@ param(
     [switch]$LiveMetrics,
     [switch]$CpuOnly,
     [switch]$ResidentVerify,
+    [ValidateSet(1,2,4,8)][int]$VerifyQueueDepth=8,
+    [switch]$PipelineIntegrity=$true,
+    [switch]$CpuVerify,
+    [switch]$GpuPreset,
     [switch]$AutoVerify,
     [ValidateSet(256,512,1024)][int]$ResidentLimitKiB=256,
-    [ValidateRange(10,90)][int]$VerifyDutyPercent=80,
+    [ValidateRange(10,90)][int]$VerifyDutyPercent=70,
     [switch]$CrossCheck,
     [ValidateRange(1,4)][int]$IntegrityThreads=4,
     [switch]$VerifyOnly,
@@ -83,14 +87,38 @@ param(
     [switch]$KeepOutputs
 )
 $ErrorActionPreference='Stop'
+if($CpuVerify -and ($ResidentVerify -or $AutoVerify -or $CrossCheck)){throw 'CpuVerify conflicts with GPU verification.'}
+if($GpuPreset){
+    if(!$CpuVerify -and !$CrossCheck -and !$ResidentVerify){$AutoVerify=$true}
+    if(!$CpuVerify -and !$PSBoundParameters.ContainsKey('AdaptiveVerify')){$AdaptiveVerify=$true}
+    if($CpuOnly -or $Backend -ne 'OpenCL' -or $AutoTune -or $Profile -in 'Speed','Quality'){throw 'GpuPreset requires OpenCL Short Compact.'}
+    $GpuRank=$true
+    $GpuParse=$true
+    $Quality=@('Short')
+    $Layout=@('Compact')
+    if(!$PSBoundParameters.ContainsKey('Threads')){$Threads=[math]::Min(20,[Environment]::ProcessorCount)}
+    if(!$PSBoundParameters.ContainsKey('ParallelDecode')){$ParallelDecode=$true}
+    if(!$PSBoundParameters.ContainsKey('DecodeBatch')){$DecodeBatch=64}
+    if(!$PSBoundParameters.ContainsKey('VerifyBatch')){$VerifyBatch=64}
+    if(!$PSBoundParameters.ContainsKey('VerifyThreads')){$VerifyThreads=8}
+    if(!$PSBoundParameters.ContainsKey('OverlapVerify')){$OverlapVerify=$true}
+}
 if($AutoVerify -and ($CrossCheck -or $ResidentVerify)){throw 'Choose automatic selection or forced resident verification.'}
 if($CrossCheck -or $AutoVerify){$ResidentVerify=$true}
 if($CpuOnly -and ($ResidentVerify -or $V6Exe -or $AutoTune -or $GpuParse -or $GpuRank)){throw 'Conflicting CPU-only settings.'}
 if($ResidentVerify -and $Backend -ne 'OpenCL'){throw 'Resident verification requires OpenCL.'}
-function Read-VerificationStats([string]$text,[bool]$requested){
-    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L;Choice='CPU';ProbeCount=0;ProbeCpuMs=0;ProbeGpuMs=0;ConcurrentCpuMiB=0;GpuDecodeMs=0;GpuHashMs=0;GpuTransferMs=0;MissingEvents=0;ResidentLimitKiB=$ResidentLimitKiB;VerifyDutyCap=$VerifyDutyPercent}
+function Read-VerificationStats([string]$text,[bool]$requested,$cache=$outputCache){
+    $choicePath=$cache.Path
+    $cachedCpu=$cache.Mode -eq 'CPU'
+    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L;Choice='CPU';CachedHint=$cache.Mode;SampleMiB=0;HybridMiBps=0;CpuEstimateMiBps=0;ProbeCount=0;ProbeCpuMs=0;ProbeGpuMs=0;ConcurrentCpuMiB=0;GpuDecodeMs=0;GpuHashMs=0;GpuTransferMs=0;MissingEvents=0;ResidentLimitKiB=$ResidentLimitKiB;VerifyDutyCap=$VerifyDutyPercent;QueueCeiling=$VerifyQueueDepth;PeakQueued=0;SubmittedBatches=0;ReorderedBatches=0;StolenMiB=0;PipelineIntegrity=[bool]$PipelineIntegrity}
     $table=[regex]::Match($text,'\[integrity\] check tableNs=(\d+)')
     if($table.Success){$stats.TableCheckMs=[math]::Round([long]$table.Groups[1].Value/1e6,3)}
+    if($requested -and $cachedCpu){
+        $stats.ResidentStatus='Cached CPU'
+        $stats.Choice='cached-cpu'
+        Write-Host 'Using the cached CPU verification choice.'
+        return $stats
+    }
     if($requested){
         $stats.ResidentStatus='CPU fallback'
         $counts=[regex]::Match($text,'\[resident\] streams=(\d+) verified=(\d+) crosscheck=(\d+) failed=(\d+)')
@@ -111,6 +139,14 @@ function Read-VerificationStats([string]$text,[bool]$requested){
             $stats.ResidentDownloadBytes=[long]$traffic.Groups[2].Value
             $stats.RetryChunks=[long]$traffic.Groups[3].Value
         }
+        $queue=[regex]::Match($text,'\[resident-queue\] peak=(\d+) submitted=(\d+) reordered=(\d+) stolenBytes=(\d+)')
+        if($queue.Success){
+            $stats.PeakQueued=[int]$queue.Groups[1].Value
+            $stats.SubmittedBatches=[long]$queue.Groups[2].Value
+            $stats.ReorderedBatches=[long]$queue.Groups[3].Value
+            $stats.StolenMiB=[math]::Round([double]$queue.Groups[4].Value/1MB,2)
+            Write-Host "Peak queues $($stats.PeakQueued) | submitted $($stats.SubmittedBatches) | reordered $($stats.ReorderedBatches) | CPU took $($stats.StolenMiB) MiB"
+        }
         $decision=[regex]::Match($text,'\[resident-choice\] mode=(\w+) samples=(\d+) cpuNs=(\d+) gpuNs=(\d+) concurrentBytes=(\d+)')
         if($decision.Success){
             $stats.Choice=$decision.Groups[1].Value
@@ -126,6 +162,27 @@ function Read-VerificationStats([string]$text,[bool]$requested){
             $stats.GpuHashMs=[math]::Round([double]$stages.Groups[2].Value/1e6,3)
             $stats.GpuTransferMs=[math]::Round([double]$stages.Groups[3].Value/1e6,3)
             $stats.MissingEvents=[long]$stages.Groups[4].Value
+        }
+        $policyLog=[regex]::Match($text,'\[verify-policy\] warm=\d+ measuredBytes=(\d+)')
+        if($policyLog.Success){
+            $stats.SampleMiB=[math]::Round([double]$policyLog.Groups[1].Value/1MB,3)
+            if($stats.ProbeGpuMs -gt 0 -and $stats.ProbeCpuMs -gt 0){
+                $stats.HybridMiBps=[math]::Round(1000*$stats.SampleMiB/$stats.ProbeGpuMs,2)
+                $stats.CpuEstimateMiBps=[math]::Round(1000*$stats.SampleMiB/$stats.ProbeCpuMs,2)
+                Write-Host "Sampled $($stats.SampleMiB) MiB | hybrid $($stats.HybridMiBps) MiB/s | CPU estimate $($stats.CpuEstimateMiBps) MiB/s"
+            }
+        }
+        if($stats.MissingEvents){Write-Warning "Incomplete GPU timings. Check [resident-event] in verification stderr."}
+        if($choicePath -and $stats.ProbeCount -ge 3 -and $stats.RetryChunks -eq 0 -and
+           $stats.ProbeCpuMs -gt 0 -and $stats.ProbeGpuMs -gt 0 -and $stats.SampleMiB -ge 16){
+            $hint=if($stats.ResidentStatus -eq 'Auto CPU' -and $stats.ProbeGpuMs -gt 1.15*$stats.ProbeCpuMs){'CPU'}
+                elseif($stats.Choice -eq 'hybrid' -and $stats.ResidentStatus -eq 'GPU assisted' -and $stats.ProbeCpuMs -gt 1.03*$stats.ProbeGpuMs){'Hybrid'}
+            if($hint){
+                try{
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($choicePath))
+                    [IO.File]::WriteAllText($choicePath,$hint)
+                }catch{Write-Verbose "Verification cache skipped. $_"}
+            }
         }
         Write-Host "Choice $($stats.Choice) | GPU ms decode $($stats.GpuDecodeMs) hash $($stats.GpuHashMs) transfer $($stats.GpuTransferMs) | concurrent CPU $($stats.ConcurrentCpuMiB) MiB"
         if($stats.ResidentStatus -in 'CPU fallback','Device error'){
@@ -143,7 +200,7 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.7 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.9 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
@@ -176,6 +233,28 @@ if($V6Exe){
     $V6Exe=Resolve-WimProgram $V6Exe
     if($V6Exe -eq $v7){throw 'Select separate V6 and V7 executables.'}
 }
+# Read once so every iteration of one invocation uses the same policy.
+$sourceCache=@{Path=$null;Mode='Cold'}
+$outputCache=@{Path=$null;Mode='Cold'}
+if($AutoVerify -and !$NoProfileCache -and $env:LOCALAPPDATA -and ($VerifyOnly -or ($Quality.Count -eq 1 -and $Layout.Count -eq 1 -and !$AutoTune))){
+    try{
+        $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
+            Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
+        if(!$adapters.Count){throw 'No adapter identity'}
+        $key="V7.9|$env:PROCESSOR_IDENTIFIER|$($adapters -join ',')|$Device|$($src.FullName)|$($src.Length)|$($src.LastWriteTimeUtc.Ticks)|$VerifyOnly|$Index|$Quality|$Layout|$GpuRank|$GpuParse|$VerifyThreads|$VerifyBatch|$VerifyQueueDepth|$VerifyDutyPercent|$ResidentLimitKiB|$ParallelDecode|$AdaptiveVerify|$OverlapVerify|$DisableNvml|$Profile|$MaxGpuPercent|$PipelineIntegrity|$((Get-Item -LiteralPath $v7).LastWriteTimeUtc.Ticks)"
+        $key+="|$Threads|$BatchChunks|$QueueDepth|$WorkChunks|$MaxRamPercent|$MaxVramPercent|$MaxCpuPercent|$GpuHighSamples|$HighSamples|$($v7)"
+        foreach($role in 'Source','Output'){
+            $hash=[Security.Cryptography.SHA256]::Create()
+            try{$id=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes("$key|$role"))).Replace('-','')}finally{$hash.Dispose()}
+            $entry=if($role -eq 'Source'){$sourceCache}else{$outputCache}
+            $entry.Path=Join-Path $env:LOCALAPPDATA "WimlibGPU\Profiles\verify79-$id.txt"
+            if((Test-Path -LiteralPath $entry.Path -PathType Leaf) -and (Get-Item -LiteralPath $entry.Path).LastWriteTimeUtc -gt [datetime]::UtcNow.AddDays(-1)){
+                $hint=[IO.File]::ReadAllText($entry.Path)
+                if($hint -in 'CPU','Hybrid'){$entry.Mode=$hint}
+            }
+        }
+    }catch{Write-Verbose "Verification cache unavailable. $_"}
+}
 $depth=$QueueDepth
 $base=Get-Item -LiteralPath $WorkRoot
 if(!$base.PSIsContainer -or $base.FullName -notmatch '^[a-z]:\\'){throw 'Choose an existing local work directory.'}
@@ -207,15 +286,21 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
     if($observe){$envs['WIMLIB_GPU_LIVE']='1'}
     $checking=$phase -in 1,5
     if($Program -eq $v7){
+        $envs['WIMLIB_GPU_PIPE_INTEGRITY']="$([int][bool]$PipelineIntegrity)"
         $envs['WIMLIB_GPU_INTEGRITY_THREADS']="$IntegrityThreads"
-        if($ResidentVerify -and $checking -and ($VerifyOnly -or ($Label -like 'GPU-*-verify' -and $Label -notlike 'GPU-V6-*'))){
+        $cache=if($phase -eq 1){$sourceCache}else{$outputCache}
+        if($ResidentVerify -and $cache.Mode -ne 'CPU' -and $checking -and ($VerifyOnly -or $Label -eq 'source-gpu-verify' -or ($Label -like 'GPU-*-verify' -and $Label -notlike 'GPU-V6-*'))){
             $envs['WIMLIB_GPU_RESIDENT']='1'
+            $envs['WIMLIB_GPU_VERIFY_WARM']="$([int]($cache.Mode -eq 'Hybrid'))"
+            $envs['WIMLIB_GPU_VERIFY_QUEUES']="$VerifyQueueDepth"
+            $envs['WIMLIB_GPU_NVML']="$([int](!$DisableNvml))"
             $envs['WIMLIB_GPU_VERIFY_CHOOSE']="$([int][bool]$AutoVerify)"
             $envs['WIMLIB_GPU_RESIDENT_KIB']="$ResidentLimitKiB"
             $envs['WIMLIB_GPU_VERIFY_DUTY']="$VerifyDutyPercent"
             foreach($k in 'MAX_GPU','MAX_RAM','MAX_VRAM','GPU_SAMPLES','RAM_SAMPLES','VRAM_SAMPLES'){
                 $envs["WIMLIB_GPU_$k"]=[string]$policy.Vars[$k]
             }
+            if(!$MaxGpuPercent -and $Profile -eq 'Manual'){$envs['WIMLIB_GPU_MAX_GPU']='85'}
             $envs['WIMLIB_GPU_CROSSCHECK']="$([int][bool]$CrossCheck)"
         }
         if($CpuOnly -and $policy.Enabled -and $phase -eq 3){
@@ -295,7 +380,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             if($snapshots.Count){
                 $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
                 if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
-            }else{Write-Warning "No native observations for $Label. Check the V7.7 build."}
+            }else{Write-Warning "No native observations for $Label. Check the V7.9 build."}
             if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
         }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}
@@ -346,7 +431,7 @@ if($VerifyOnly){
             foreach($m in [regex]::Matches($raw,"\b$($key)Ns=(\d+)")){$ns+=[long]$m.Groups[1].Value}
             $verifyRow["$($key)Ms"]=[math]::Round($ns/1e6,3)
         }
-        $stats=Read-VerificationStats $raw ([bool]$ResidentVerify)
+        $stats=Read-VerificationStats $raw ([bool]$ResidentVerify) $sourceCache
         [pscustomobject]($verifyRow+$stats)
     }
     $timings | Export-Csv "$root\verification.csv" -NoTypeInformation -Encoding UTF8
@@ -354,6 +439,15 @@ if($VerifyOnly){
     return
 }
 $sourceSeconds=Invoke-WimTestStep source-verify @('verify',$src.FullName)
+$gpuSourceSeconds=$sourceSeconds
+$gpuSourceChoice='CPU'
+if($ResidentVerify){
+    $gpuSourceSeconds=Invoke-WimTestStep source-gpu-verify @('verify',$src.FullName)
+    $sourceLog=[IO.File]::ReadAllText("$root\source-gpu-verify.err").Replace([string][char]0,'')
+    $sourceStats=Read-VerificationStats $sourceLog $true $sourceCache
+    $gpuSourceChoice=$sourceStats.Choice
+    [pscustomobject]$sourceStats | Export-Csv "$root\source-verification.csv" -NoTypeInformation -Encoding UTF8
+}
 $null=Invoke-WimTestStep source-info @('info',$src.FullName)
 $rows=@()
 $configs=[ordered]@{}
@@ -431,8 +525,10 @@ for($i=1;$i -le $Iterations;$i++){
         if($CpuOnly -and $live){Save-WimSamples $diag $root $label $script:runCache ($status -eq 'CPU')}
         if($live -and !$CpuOnly){Save-WimSamples $diag $root $label $script:runCache ($status -eq 'GPU' -and $actual -eq $Backend)}
         $bytes=(Get-Item -LiteralPath $file).Length
+        $sourceTime=if($mode -in 'CPU','V6'){$sourceSeconds}else{$gpuSourceSeconds}
         $r=[pscustomobject]@{
-            SourceVerifySec=$sourceSeconds;WorkflowSec=[math]::Round($sourceSeconds+$sec+$verifySec,4)
+            SourceVerifySec=$sourceTime;SourceChoice=$(if($mode -in 'CPU','V6'){'CPU'}else{$gpuSourceChoice})
+            WorkflowSec=[math]::Round($sourceTime+$sec+$verifySec,4)
             TableCreateMs=Read-Total tableNs
             VerifyReadMs=$verifyRead;VerifyDecodeMs=$verifyDecode;VerifyHashMs=$verifyHash
             ResultBuffers=$ResultBuffers;GpuRank=$GpuRank;Avx2Parser=$Avx2Parser;ExploreWorkers=$ExploreWorkers;GpuParse=$GpuParse;OverlapVerify=$OverlapVerify;AdaptiveVerify=$AdaptiveVerify

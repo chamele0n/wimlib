@@ -624,7 +624,7 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
     l.baseline=workers>1?cpu_baseline():-1;
     l.warm_batch=SET(WARM_BATCH,0,0,2048);
     l.high[0]=SET(MAX_CPU,85,10,100);
-    l.high[1]=SET(MAX_GPU,90,10,100);
+    l.high[1]=SET(MAX_GPU,85,10,100);
     l.high[2]=SET(MAX_RAM,75,10,100);
     l.high[3]=SET(MAX_VRAM,85,10,100);
     l.samples[0]=SET(CPU_SAMPLES,3,2,60);
@@ -716,7 +716,10 @@ static ULONGLONG process_ticks(void)
  * and the CPU decoder controller. Missing counters cannot drive a ramp. */
 struct verify_meter {
     struct sensors s;
-    ULONGLONG last;
+    struct nv_reader nv;
+    ULONGLONG last,last_nv;
+    unsigned depth,max_depth,readings,peaks,windows,saturated,cool;
+    int latest;
     unsigned duty,cap,hot[3],limit[3],samples[3],healthy;
 };
 struct verify_meter *verify_meter_open(struct gpu_search *gpu)
@@ -727,13 +730,23 @@ struct verify_meter *verify_meter_open(struct gpu_search *gpu)
     struct tuning hint={0};
     hint.identified=wgpu_adapter(gpu,&hint.luid,hint.name,sizeof(hint.name));
     identify(&hint,s);
-    m->limit[0]=SET(MAX_GPU,90,10,100);
+    nv_open(&m->nv,hint.name);
+    m->latest=-1;
+    m->depth=1;
+    m->max_depth=SET(VERIFY_QUEUES,8,1,8);
+    MEMORYSTATUSEX initial={0};initial.dwLength=sizeof(initial);
+    /* Discrete adapters with ample host headroom can start one step higher
+     * on a validated warm profile. Otherwise require measured headroom. */
+    if(SET(VERIFY_WARM,0,0,1) && m->max_depth>=2 && s->dedicated_mib>=4096 &&
+       GlobalMemoryStatusEx(&initial) && initial.dwMemoryLoad<60 &&
+       initial.ullAvailPhys>=(4ULL<<30))m->depth=2;
+    m->limit[0]=SET(MAX_GPU,85,10,100);
     m->limit[1]=SET(MAX_RAM,75,10,100);
     m->limit[2]=SET(MAX_VRAM,85,10,100);
     m->samples[0]=SET(GPU_SAMPLES,3,2,60);
     m->samples[1]=SET(RAM_SAMPLES,3,2,60);
     m->samples[2]=SET(VRAM_SAMPLES,3,2,60);
-    m->cap=SET(VERIFY_DUTY,80,10,90);
+    m->cap=SET(VERIFY_DUTY,70,10,90);
     if(m->cap>m->limit[0])m->cap=m->limit[0];
     m->duty=m->cap<60?m->cap:60;
     if(!PdhOpenQueryW(NULL,0,&s->query)){
@@ -751,7 +764,9 @@ struct verify_meter *verify_meter_open(struct gpu_search *gpu)
 }
 static void verify_adjust(struct verify_meter *m,double load[3])
 {
-    int down=0,healthy=load[0]>=0 && load[1]>=0;
+    int down=m->saturated,healthy=load[0]>=0 && load[1]>=0 && !m->windows && !m->saturated;
+    m->saturated=0;
+    if(m->cool){m->cool--;healthy=0;}
     for(unsigned i=0;i<3;i++){
         m->hot[i]=load[i]>=m->limit[i]?m->hot[i]+1:0;
         if(load[i]>=m->limit[i]-5)healthy=0;
@@ -759,18 +774,47 @@ static void verify_adjust(struct verify_meter *m,double load[3])
     }
     m->healthy=healthy?m->healthy+1:0;
     if(down){
+        m->healthy=0;m->cool=3;
+        if(m->depth>1)m->depth/=2;
         m->duty=m->duty>20?m->duty-10:10;
         memset(m->hot,0,sizeof(m->hot));
     }else if(m->healthy>=2){
+        if(m->depth && m->depth*2<=m->max_depth)m->depth*=2;
         m->duty=m->duty+5<m->cap?m->duty+5:m->cap;
         m->healthy=0;
+    }
+}
+unsigned verify_meter_depth(struct verify_meter *m){return m?m->depth:1;}
+/* Re-evaluate the latest eight readings on every sample so a sustained
+ * spike spanning two fixed windows is visible. Rearm on fresh data. */
+static int high_four(unsigned bits)
+{
+    bits&=15;
+    return bits==7 || bits==11 || bits==13 || bits==14 || bits==15;
+}
+static void verification_peak(struct verify_meter *m,int reading)
+{
+    m->latest=reading;
+    if(reading<0){m->peaks=m->readings=m->windows=0;return;}
+    m->peaks=((m->peaks<<1)|(reading>=95))&255;
+    if(m->readings<8)m->readings++;
+    m->windows=m->readings>=4 && high_four(m->peaks);
+    if(m->readings==8 && m->windows && high_four(m->peaks>>4)){
+        m->saturated=1;m->readings=m->windows=m->peaks=0;
     }
 }
 unsigned verify_meter_duty(struct verify_meter *m)
 {
     if(!m)return 40;
     ULONGLONG now=GetTickCount64();
+    if(m->nv.device && now-m->last_nv>=500){
+        struct nv_usage u;
+        if(now-m->last_nv>1500)m->windows=m->peaks=m->readings=0;
+        m->last_nv=now;
+        verification_peak(m,!m->nv.usage(m->nv.device,&u) && u.gpu<=100?(int)u.gpu:-1);
+    }
     if(now-m->last<1000)return m->duty;
+    if(now-m->last>2500){m->healthy=0;memset(m->hot,0,sizeof(m->hot));}
     m->last=now;
     struct sensors *s=&m->s;
     MEMORYSTATUSEX mem={0};mem.dwLength=sizeof(mem);
@@ -786,14 +830,17 @@ unsigned verify_meter_duty(struct verify_meter *m)
             if(pct>load[2])load[2]=pct;
         }
     }
+    if(load[0]<0 && m->latest>=0)load[0]=m->latest;
+    int peak=m->saturated;
     verify_adjust(m,load);
-    fwprintf(stderr,L"[resident-control] gpu=%.1f ram=%.1f vram=%.1f duty=%u\n",
-        load[0],load[1],load[2],m->duty);
+    fwprintf(stderr,L"[resident-control] gpu=%.1f ram=%.1f vram=%.1f duty=%u depth=%u nvml=%d saturated=%d recentMask=%u samples=%u cooldown=%u\n",
+        load[0],load[1],load[2],m->duty,m->depth,m->latest,peak,m->peaks,m->readings,m->cool);
     return m->duty;
 }
 void verify_meter_close(struct verify_meter *m)
 {
     if(!m)return;
+    nv_close(&m->nv);
     if(m->s.query)PdhCloseQuery(m->s.query);
     if(m->s.adapter)m->s.adapter->lpVtbl->Release(m->s.adapter);
     free(m->s.items);free(m);

@@ -1,4 +1,4 @@
-# V7.7 Windows x64 GPU experiments
+# V7.9 Windows x64 GPU experiments
 
 Use a fresh folder without spaces. Keep each executable with its own DLLs.
 These examples use Windows PowerShell 5.1 and the MSYS2 CLANG64 setup from
@@ -6,96 +6,183 @@ V6. Install the vendor's OpenCL GPU runtime. The standard build does not
 require the CUDA toolkit. The executable defaults to CPU compression outside
 the benchmark scripts. All experimental modes produce normal LZX streams.
 
-## V7.7 first run
+## V7.9 first run
 
-Build from a fresh folder. Run the counter installation once from an
-elevated Windows PowerShell window to add the Verification category.
-Existing categories are preserved.
+Extract the source ZIP and run Windows PowerShell on the test PC. Existing
+PerfMon registrations can stay. Omit PublishCounters if unregistered.
 
-    Set-Location "$HOME\Desktop\wimlib-v7.7"
+    Set-Location "$HOME\Desktop\wimlib-v7.9"
     .\Build-Windows.ps1
-    .\WimPerfMon.ps1 -Install
+    $case = @{
+        SourceWim = 'E:\sources\install.wim'
+        Threads = 20
+        GpuPreset = $true
+        NoProfileCache = $true
+        Telemetry = $true
+        PublishCounters = $true
+        Iterations = 1
+    }
+    .\Test-RealWim.ps1 @case -VerifyOnly -CrossCheck
+    .\Test-RealWim.ps1 @case -VerifyOnly -CpuVerify
+    .\Test-RealWim.ps1 @case -VerifyOnly -ResidentVerify
+    .\Test-RealWim.ps1 @case -VerifyOnly
+    $case.Iterations = 3
+    .\Test-RealWim.ps1 @case
 
-In a fresh Windows PowerShell session in the same directory, run
+Stop on a failed cross-check or digest mismatch. Check the reported GPU
+coverage, CPU retries, selected policy and pressure events. The preset uses
+Short Compact with ranking and parsing, parallel decode, overlapped verification
+and automatic CPU or hybrid verification. Use -CpuVerify to retain acceleration
+for export alone. The Windows integrity pipeline defaults to four workers.
+Use -PipelineIntegrity:$false for grouped processing or -IntegrityThreads 1
+for serial processing.
 
-    .\Test-WimPerfMon.ps1 -Seconds 10
-    $v77 = @{
+The full comparison runs a CPU source check and a separate accelerated-policy
+source check. See source-verification.csv. Each WorkflowSec charges the
+corresponding source check once plus export and output verification. It
+excludes metadata commands, servicing and ISO creation. Total benchmark
+wall time includes both checks and all trials.
+
+Automatic selection measures concurrent completion across sampled groups
+and estimates CPU time using CPU work plus replay of sampled GPU resources.
+The estimate can differ from a complete CPU pass. Compare against -CpuVerify.
+Queue depth starts at one on cold runs and can grow to eight. CPU and GPU
+pressure responses are independent. The GPU duty setting controls pacing
+and cannot guarantee an instantaneous utilization ceiling.
+
+To check warm starts, run twice with the same image and settings.
+
+    $case.Remove('NoProfileCache')
+    $case.Iterations = 1
+    .\Test-RealWim.ps1 @case
+    .\Test-RealWim.ps1 @case
+
+The benchmark remembers clear decisions for 24 hours by machine, driver,
+build, source identity, settings and verification role. A hybrid hint can
+start at depth two when memory permits. Every run still checks the data.
+
+### Other Windows images
+
+Supply existing standalone WIMs. This read-only test reports CPU and automatic
+verification results in comparison.csv. Optional -CrossCheck requires GPU
+coverage and is intended for supported images.
+
+    .\Test-WimCompatibility.ps1 -SourceWim 'C:\WimTest\Original.wim','E:\sources\install.wim' -Telemetry -PublishCounters
+
+### Windows commands outside the benchmark
+
+    $exe = ".\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe"
+    & $exe verify E:\sources\install.wim --gpu
+    & $exe verify E:\sources\install.wim --cpu-only
+    & $exe export E:\sources\install.wim all .\new-test.wim --recompress --compress=LZX:50 --chunk-size=32768 --gpu --adaptive-workers
+    if ($LASTEXITCODE -eq 0) { & $exe verify .\new-test.wim --gpu }
+
+Choose a fresh output path. On verify, --gpu selects automatic verification,
+--gpu-verify requests resident processing and --gpu-crosscheck compares with
+CPU. On export, --gpu controls compression. Verify the output separately.
+
+## V7.8 first run (historical defaults)
+
+Use a fresh directory on the Windows test computer. The three V7.7
+PerfMon categories are unchanged. If they were already registered, skip
+installation. Otherwise run .\WimPerfMon.ps1 -Install once elevated or
+replace PublishCounters below with LiveMetrics for CSV only.
+
+    Set-Location "$HOME\Desktop\wimlib-v7.9"
+    .\Build-Windows.ps1
+    $v78 = @{
         SourceWim='E:\sources\install.wim'
         Threads=20; BatchChunks=64; Buffers=3; QueueDepth=8; WorkChunks=4
         Quality='Short'; Layout='Compact'; ParallelDecode=$true
         DecodeThreads=4; DecodeBatch=64; VerifyThreads=8; VerifyBatch=64
         OverlapVerify=$true; Iterations=1; PublishCounters=$true; Telemetry=$true
+        NoProfileCache=$true
     }
 
-For CSV alone replace PublishCounters with LiveMetrics. Telemetry is optional.
-Keep an original copy of the WIM. Start with read-only verification.
+### Read-only checks
 
-    .\Test-RealWim.ps1 @v77 -VerifyOnly
-    .\Test-RealWim.ps1 @v77 -VerifyOnly -CrossCheck
-    .\Test-RealWim.ps1 @v77 -VerifyOnly -ResidentVerify
-    .\Test-RealWim.ps1 @v77 -VerifyOnly -AutoVerify
+Keep a known-good original. Run each command separately and stop on errors.
+The first pair isolates the integrity-table pipeline. A source with no
+integrity table cannot measure that optimization. CrossCheck requires GPU
+coverage and independently verifies every stream on CPU. Stop on any
+mismatch. ResidentVerify requests GPU work even when CPU would be quicker.
 
-Stop on a digest error or failed cross-check. CrossCheck requires GPU
-coverage and verifies every stream independently on CPU. ResidentVerify
-forces an attempt on eligible resources. AutoVerify times both paths on
-the same first three batches, charging preparation and outstanding pacing
-to the GPU. It switches to CPU when GPU time equals or exceeds CPU time.
-After a win it probes every 16 batches and switches after three consecutive
-losses. Cache warmth, sampling cost and concurrent work affect this estimate.
-Check full wall time before choosing a default. Probe bytes count toward
-GPU coverage. Each stream contributes to completion progress once.
+    .\Test-RealWim.ps1 @v78 -VerifyOnly
+    .\Test-RealWim.ps1 @v78 -VerifyOnly -PipelineIntegrity
+    .\Test-RealWim.ps1 @v78 -VerifyOnly -CrossCheck -VerifyQueueDepth 4
+    .\Test-RealWim.ps1 @v78 -VerifyOnly -ResidentVerify -VerifyQueueDepth 1
+    .\Test-RealWim.ps1 @v78 -VerifyOnly -ResidentVerify -VerifyQueueDepth 4
+    .\Test-RealWim.ps1 @v78 -VerifyOnly -AutoVerify
 
-GPU pacing is always active for these three options, including the native
-CLI. One batch is outstanding at most. The worker starts at up to 60%
-duty, uses elapsed batch time to delay the next launch and can rise five
-points after two healthy readings up to 80% by default. The caller checks
-pressure between batches about once a second. Three consecutive high
-samples on one resource lower duty by ten points down to 10%. The batch
-limit shrinks below 50% and 30% duty. Default pressure thresholds are
-90% busiest GPU engine, 75% physical RAM and 85% VRAM. Missing GPU
-readings prevent increases. Duty controls submission time. Instantaneous
-utilization can reach 100%. AdaptiveVerify separately adjusts CPU decoder
-threads. Adaptive and Profile control compression.
+For an optional pressure test use the same 256 KiB resource cap.
 
-    .\Test-RealWim.ps1 @v77 -VerifyOnly -ResidentVerify -AdaptiveVerify -MaxGpuPercent 85 -VerifyDutyPercent 70 -GpuHighSamples 3
+    .\Test-RealWim.ps1 @v78 -VerifyOnly -ResidentVerify -VerifyQueueDepth 8 -AdaptiveVerify -MaxGpuPercent 85 -VerifyDutyPercent 70 -GpuHighSamples 3
 
-For larger whole LZX resources, cross-check before timing. The default
-limit is 256 KiB, with 512 and 1024 KiB experimental. The fixed batch
-budget stays at 16 MiB. Unsupported streams and device failures go to CPU.
-Digest mismatches abort verification.
-
-    .\Test-RealWim.ps1 @v77 -VerifyOnly -CrossCheck -ResidentLimitKiB 1024
-    .\Test-RealWim.ps1 @v77 -VerifyOnly -ResidentVerify -ResidentLimitKiB 1024
-
-Open another PowerShell window while a test runs.
+Compare verification.csv, Live.csv, source-1-verify.err and NVIDIA samples.
+Use the same workload and repeat interesting comparisons three times.
+In another Windows PowerShell session during verification, run
 
     .\Show-WimPerfMon.ps1 -View Verification
 
-Check verification.csv or results.csv for selection, probe timings,
-concurrent CPU volume, GPU coverage and OpenCL stage timings. MissingEvents
-indicates incomplete timing data. Live.csv records per-sample stage times,
-CPU throughput assigned alongside GPU batches, duty and queue occupancy.
-The queue gauge can miss short batches. The CPU volume counts whole groups
-assigned during dispatch, even if one side finishes early.
+### Reading the results
 
-For final comparisons repeat the CPU baseline and the winning option three
-times. Aim to beat the prior 22.8 s source check with zero errors. Keep
-GPU compression within 2% of 51.93 s and size within 1% of the CPU WIM
-on the same patched image. These are comparison targets on the test PC.
+- VerifyQueueDepth is a ceiling of 1, 2, 4 (default) or 8. QueueDepth
+  controls compression. The verifier starts at one queue and a 60% duty
+  target or a lower user ceiling. Two healthy readings can double depth
+  and add five duty points up to the cap. Each extra queue costs about
+  16 MiB host and 32 MiB device buffers plus driver overhead. Depth can
+  be limited by available hardware or allocation failures.
+- The default pressure thresholds are 90% GPU, 75% RAM and 85% VRAM.
+  Three consecutive high readings of one resource halve depth and cut
+  duty by ten points. Recovery waits three controller samples. On an
+  identified NVIDIA GPU, NVML can additionally trigger a reduction after
+  two consecutive groups of four readings each contain at least three
+  readings at 95% or above. Sampling is best effort between jobs, about
+  one second for PDH and half a second for NVML. -DisableNvml disables
+  the extra signal. Instantaneous GPU load can reach 100%. Check
+  [resident-control] for depth, duty, nvml (-1 means missing) and saturated.
+- PeakQueued measures outstanding jobs. ReorderedBatches counts retirements
+  behind a later sequence number. Zero is valid if jobs finish in order.
+  StolenMiB counts unsubmitted GPU candidates moved to CPU when it runs
+  out of independent work. ConcurrentCpuMiB counts assigned CPU work while
+  GPU jobs are outstanding. OpenCL event durations can overlap. Compare
+  wall times rather than adding kernel timings.
+- All eligible streams are grouped by decoded size. The default limit
+  stays at 256 KiB. Larger limits remain experimental. Failed device work
+  and unsupported chunks return to CPU. A wrong digest aborts verification.
+- AutoVerify compares the same first three batches on CPU and GPU one at
+  a time. It can choose CPU before ramp-up. After a win it checks every
+  16 batches and stops GPU dispatch after three consecutive losses.
+  This conservative policy can miss a multi-queue win. Use forced tests
+  to measure queue scaling. Without NoProfileCache a verified CPU choice
+  with over 15% probe advantage can be reused for 24 hours on a matching
+  machine, driver, input and configuration. A cache hit still verifies
+  the entire WIM on CPU. CrossCheck and forced tests bypass this cache.
+- AdaptiveVerify controls CPU decoder threads separately. Adaptive and
+  Profile apply to compression. PipelineIntegrity overlaps caller reads
+  with concurrent integrity jobs and consumes digests in table order.
+  It applies to verification and fresh table creation. Four integrity
+  threads remain the benchmark default. One thread uses the serial path.
 
-    $v77.Iterations=3
-    .\Test-RealWim.ps1 @v77 -GpuRank -GpuParse
-    .\Test-RealWim.ps1 @v77 -GpuRank -GpuParse -AutoVerify
+### End-to-end confirmation
 
-Four integrity threads are the benchmark default. Use -IntegrityThreads 1
-for the serial control. The full benchmark keeps source and CPU output
-checks on CPU. The selected verifier applies to the V7.7 GPU output.
-CombinedSec includes export and output verification. WorkflowSec adds
-source verification once and excludes DISM and ISO creation.
+    $v78.Iterations=3
+    .\Test-RealWim.ps1 @v78 -GpuPreset
+    .\Test-RealWim.ps1 @v78 -GpuPreset -PipelineIntegrity
+
+GpuPreset selects Short Compact with GPU ranking and parsing. CPU
+verification is the default. With AutoVerify or ResidentVerify, only V7.8
+GPU outputs use the selected verifier in the full benchmark. CombinedSec
+covers export and output verification. WorkflowSec adds source verification
+once and excludes DISM and ISO mastering. The previous patched WIM benchmark
+recorded 51.61 s export and 98.187 s workflow with CPU verification.
+Aim to improve workflow time without sacrificing verification or increasing
+the size gap above 1%. The native CLI and benchmark have separate thread
+and I/O settings. The following Windows flags do not launch a benchmark.
 
 ### Windows command line
 
-    $exe = ".\wimlib-1.14.5-gpu-v7.7-windows-x86_64-bin\wimlib-imagex.exe"
+    $exe = ".\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe"
     & $exe verify E:\sources\install.wim --gpu-crosscheck
     & $exe verify E:\sources\install.wim --gpu-verify
     & $exe verify E:\sources\install.wim --gpu-verify-auto
@@ -103,7 +190,7 @@ source verification once and excludes DISM and ISO creation.
     & $exe export E:\sources\install.wim all .\cpu-test.wim --recompress --compress=LZX:50 --chunk-size=32768 --cpu-only --adaptive-workers
 
 Use new output filenames. The default remains CPU compression in a clean
-environment. --gpu selects OpenCL Short Compact for eligible compression.
+environment. --gpu selects OpenCL Short Compact with ranking and parsing for eligible compression.
 It does not force recompression or enable the experimental verifier.
 --cpu-only disables GPU compression and resident verification. Place the
 new options after the command and before any -- operand separator.
@@ -206,7 +293,7 @@ times and verified bytes before adopting any configuration.
 
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v7.7"
+    Set-Location "$HOME\Desktop\wimlib-v7.9"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -546,7 +633,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.7-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 
@@ -554,7 +641,12 @@ V7 handles selected-index export and final recompression. Plain -CompactWim
 keeps DISM export. The V7 defaults are Short, Compact, Auto device and OpenCL.
 Use -V7Device, -V7Backend, -V7Layout, -V7Quality, -V7Threads or -V7ParallelDecode
 to override. The smaller verified WIM wins unless -ForceV7Output is supplied.
-Inspect Logs\WimCompression.csv and V7-export.err. DISM handles CU installation.
+V7.9 enables parallel decode by default and uses ranking and parsing for
+OpenCL Short Compact. With -WimlibV7Path the scripts check the source,
+candidate and retained WIM. Choose -V7Verify Auto (default), CPU, Resident
+or CrossCheck. Use CPU verification with CUDA. Include the extra source
+check in elapsed time estimates. Inspect Logs\WimVerification.csv,
+Logs\WimCompression.csv and V7-export.err. DISM handles CU installation.
 
 ## Separate recapture experiment
 

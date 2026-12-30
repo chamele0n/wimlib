@@ -561,7 +561,7 @@ static int open_cuda(struct gpu_search *g)
     if(!n || n>=1000) return 0;
     wchar_t *base=wcsrchr(path,L'\\');
     if(!base) return 0;
-    wcscpy(base+1,L"wim-gpu-v7.7.dll");
+    wcscpy(base+1,L"wim-gpu-v7.9.dll");
     g->plugin=LoadLibraryExW(path,NULL,0x900);
     if(!g->plugin) return 0;
     int (*init)(void **,const char *,unsigned,unsigned,unsigned char **,unsigned char **);
@@ -1084,7 +1084,9 @@ fail:
 struct decode_lanes {
     void (*decode)(void *,unsigned);
     void *batch;
-    LONG next;
+    LONG next,remaining;
+    int watch;
+    HANDLE ready;
     PTP_WORK work;
 };
 static VOID CALLBACK decode_task(PTP_CALLBACK_INSTANCE ci,PVOID arg,PTP_WORK work)
@@ -1093,6 +1095,8 @@ static VOID CALLBACK decode_task(PTP_CALLBACK_INSTANCE ci,PVOID arg,PTP_WORK wor
     (void)ci;
     (void)work;
     lanes->decode(lanes->batch,(unsigned)InterlockedIncrement(&lanes->next));
+    if(lanes->watch && InterlockedDecrement(&lanes->remaining)==0 && lanes->ready)
+        SetEvent(lanes->ready);
 }
 void wgpu_decode_four(void (*decode)(void *,unsigned),void *batch)
 {
@@ -1117,8 +1121,35 @@ void wgpu_team_start(struct decode_lanes *t,void (*decode)(void *,unsigned),
 {
     if(!t){for(unsigned i=0;i<count;i++)decode(batch,i);return;}
     t->decode=decode;t->batch=batch;t->next=background?-1:0;
+    if(t->watch){
+        if(t->ready)ResetEvent(t->ready);
+        InterlockedExchange(&t->remaining,(LONG)(background?count:count?count-1:0));
+    }
     for(unsigned i=background?0:1;i<count;i++)SubmitThreadpoolWork(t->work);
     if(!background)decode(batch,0);
+}
+/* Only the verifier opts into wait-any notifications. Ordinary compression
+ * and decode teams incur no extra atomic decrement per job. */
+void wgpu_team_watch(struct decode_lanes *t)
+{
+    if(!t || t->watch)return;
+    t->watch=1;
+    t->ready=CreateEventW(NULL,TRUE,FALSE,NULL);
+}
+void wgpu_wait_any(struct decode_lanes **teams,unsigned n)
+{
+    HANDLE events[8];
+    if(!n || n>8)return;
+    for(unsigned i=0;i<n;i++){
+        if(!teams[i])return;
+        if(!teams[i]->ready){Sleep(1);return;}
+        events[i]=teams[i]->ready;
+    }
+    WaitForMultipleObjects(n,events,FALSE,100);
+}
+int wgpu_team_ready(struct decode_lanes *t)
+{
+    return !t || !InterlockedCompareExchange(&t->remaining,0,0);
 }
 void wgpu_team_wait(struct decode_lanes *t)
 {
@@ -1126,7 +1157,7 @@ void wgpu_team_wait(struct decode_lanes *t)
 }
 void wgpu_team_free(struct decode_lanes *t)
 {
-    if(t){wgpu_team_wait(t);CloseThreadpoolWork(t->work);free(t);}
+    if(t){wgpu_team_wait(t);CloseThreadpoolWork(t->work);if(t->ready)CloseHandle(t->ready);free(t);}
 }
 struct read_window {
     OVERLAPPED op;

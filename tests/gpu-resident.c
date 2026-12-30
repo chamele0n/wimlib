@@ -3,6 +3,13 @@
 #include "../src/lzx_gpu.c"
 #include <bcrypt.h>
 #include <assert.h>
+struct test_job {struct resident76 *lane;struct resident_batch *batch;int rc;};
+static void run_job(void *opaque,unsigned i)
+{
+    struct test_job *job=opaque;
+    assert(i==0);
+    job->rc=resident_run(job->lane,job->batch);
+}
 static unsigned bit;
 static void emit(unsigned char *p,unsigned value,unsigned count)
 {
@@ -85,6 +92,26 @@ int main(void)
     }
     assert(!BCryptHash(alg,NULL,0,b->input,RES_LIMIT,md,20));
     assert(!resident_run(g,b) && !memcmp(md,b->hashes[0],20));
+    struct resident76 *child=resident_lane(g);
+    struct resident_batch *other=malloc(sizeof(*other));
+    assert(child && other);
+    memcpy(other,b,sizeof(*b));
+    other->input[0]^=1;
+    unsigned char md2[20];
+    assert(!BCryptHash(alg,NULL,0,other->input,RES_LIMIT,md2,20));
+    struct test_job jobs[2]={{g,b,-1},{child,other,-1}};
+    struct decode_lanes *teams[2]={wgpu_team_create(),wgpu_team_create()};
+    assert(teams[0] && teams[1]);
+    for(int i=0;i<2;i++)wgpu_team_watch(teams[i]);
+    for(int i=0;i<2;i++)wgpu_team_start(teams[i],run_job,jobs+i,1,1);
+    wgpu_wait_any(teams,2);
+    for(int i=1;i>=0;i--){
+        wgpu_team_wait(teams[i]);
+        assert(wgpu_team_ready(teams[i]) && !jobs[i].rc);
+        assert(!memcmp(jobs[i].batch->hashes[0],i?md2:md,20));
+        wgpu_team_free(teams[i]);
+    }
+    resident_close(child);free(other);
     b->ranges[0][1]++;
     assert(resident_run(g,b)!=0);
     BCryptCloseAlgorithmProvider(alg,0);

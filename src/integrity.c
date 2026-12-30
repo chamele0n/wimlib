@@ -95,49 +95,7 @@ calculate_chunk_sha1(struct filedes *in_fd, size_t this_chunk_size,
  * group on the caller and hash independent complete regions concurrently.
  * Partial regions, reuse and allocation failure keep the serial path. */
 #ifdef _WIN32
-struct integrity76 {
-    struct decode_lanes *team;
-    u8 *data;
-    size_t size;
-    u32 first,count,width;
-    u8 hash[4][SHA1_HASH_SIZE];
-};
-static void integrity_worker76(void *p,unsigned i)
-{
-    struct integrity76 *a=p;
-    sha1(a->data+i*a->size,a->size,a->hash[i]);
-}
-static void integrity_start76(struct integrity76 *a,size_t size,u32 count)
-{
-    const char *v=getenv("WIMLIB_GPU_INTEGRITY_THREADS");
-    unsigned width=v?(unsigned)strtoul(v,NULL,10):1;
-    if(width<2 || width>4 || count<width || !size || size>INTEGRITY_CHUNK_SIZE)return;
-    a->data=MALLOC(width*size);
-    if(a->data){
-        a->size=size;a->width=width;
-        a->team=wgpu_team_create();
-    }
-}
-static void integrity_end76(struct integrity76 *a)
-{
-    wgpu_team_free(a->team);
-    FREE(a->data);
-}
-static int grouped76(struct integrity76 *a,struct filedes *fd,size_t size,
-                     off_t offset,u8 *out,u32 index,u32 total)
-{
-    if(!a->data || size!=a->size || index+1==total)
-        return calculate_chunk_sha1(fd,size,offset,out);
-    if(!a->count || index<a->first || index-a->first>=a->count){
-        a->first=index;a->count=min(a->width,total-1-index);
-        int ret=full_pread(fd,a->data,a->count*size,offset);
-        if(ret)return ret;
-        wgpu_team_start(a->team,integrity_worker76,a,a->count,0);
-        wgpu_team_wait(a->team);
-    }
-    copy_hash(out,a->hash[index-a->first]);
-    return 0;
-}
+#include "integrity_group.h"
 #define GROUP_START(sz,n) struct integrity76 group76={0}; integrity_start76(&group76,sz,n)
 #define GROUP_HASH(fd,sz,off,out,i,n) grouped76(&group76,fd,sz,off,out,i,n)
 #define GROUP_END() integrity_end76(&group76)

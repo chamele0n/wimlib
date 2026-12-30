@@ -9,7 +9,10 @@ struct verify76 {
     int crosscheck,failed;
     unsigned capacity;
     struct resident76 *gpu;
-    unsigned long long busy;
+    struct decode_lanes *team;
+    struct list_head pending;
+    unsigned long long sequence;
+    int active;
 };
 static int eligible77(struct blob_descriptor *blob,unsigned limit)
 {
@@ -63,10 +66,7 @@ static void dispatch77(void *opaque,unsigned index)
 {
     (void)index;
     struct verify76 *q=opaque;
-    resident_pace(q->gpu);
-    unsigned long long start=wgpu_now();
     q->failed=resident_run(q->gpu,&q->b);
-    q->busy=wgpu_now()-start;
 }
 
 static int cpu77(struct list_head *list,struct verify_blob_list_ctx *ctx)
@@ -111,104 +111,206 @@ verify_resident76(struct list_head *list,struct verify_blob_list_ctx *ctx)
     int compare=mode && !strcmp(mode,"1");
     struct resident76 *g=resident_open();
     if(!g)return compare?WIMLIB_ERR_UNSUPPORTED:0;
-    struct verify76 *q=CALLOC(1,sizeof(*q));
-    int ret=0,failed=0;
     const char *automatic=getenv("WIMLIB_GPU_VERIFY_CHOOSE");
     int choose=!compare && automatic && !strcmp(automatic,"1");
-    if(q){
-        LIST_HEAD(candidates);
-        LIST_HEAD(independent);
-        struct decode_lanes *team=wgpu_team_create();
-        unsigned limit=resident_limit(),samples=0,slow=0,round=0;
-        unsigned long long cpu_ns=0,gpu_ns=0,concurrent=0,target=16u<<20;
-        q->gpu=g;
-        ret=sort_blob_list_by_sequential_order(list,offsetof(struct blob_descriptor,extraction_list));
-        /* Only the caller owns file handles, lists and progress callbacks.
-         * A worker consumes one immutable copy of compressed input. */
-        if(!ret)for(struct list_head *p=list->next,*next;p!=list;p=next){
-            next=p->next;
-            struct blob_descriptor *b=list_entry(p,struct blob_descriptor,extraction_list);
-            if(eligible77(b,limit))
-                list_move_tail(p,&candidates);
-            else if(team && b->blob_location==BLOB_IN_WIM && b->size &&
-                    b->size==b->rdesc->uncompressed_size && b->size<=(64u<<20))
-                list_move_tail(p,&independent);
-        }
-        while(!ret && !list_empty(&candidates)){
-            LIST_HEAD(pending);
-            LIST_HEAD(cpu);
-            q->capacity=resident_capacity(g);
-            int probe=choose && (samples<3 || round%16==0);
-            q->crosscheck=compare || probe;
-            unsigned long long start=wgpu_now();
-            while(!list_empty(&candidates)){
-                struct list_head *p=candidates.next;
-                unsigned before=q->b.streams;
-                if(queue76(q,list_entry(p,struct blob_descriptor,extraction_list)))break;
-                list_move_tail(p,before==q->b.streams?list:&pending);
-            }
-            if(!q->b.streams)break;
-            unsigned long long io=wgpu_now()-start;
-            unsigned long long bytes=0;
-            if(!probe)while(!list_empty(&independent) && bytes<target){
-                struct blob_descriptor *b=list_entry(independent.next,struct blob_descriptor,extraction_list);
-                if(bytes+b->size>(64u<<20))break;
-                bytes+=b->size;
-                list_move_tail(independent.next,&cpu);
-            }
-            start=wgpu_now();
-            wgpu_team_start(team,dispatch77,q,1,1);
-            if(bytes)ret=cpu77(&cpu,ctx);
-            unsigned long long elapsed=wgpu_now()-start;
-            wgpu_team_wait(team);
-            unsigned long long scheduled=wgpu_now()-start;
-            if(ret)break;
+    int ret=0,failed=0,stop=0;
+    struct verify76 *slots[8]={0};
+    LIST_HEAD(independent);
+    struct list_head bins[3];
+    unsigned limit=resident_limit(),samples=0,slow=0,allocated=0,ceiling=8;
+    unsigned active=0,peak=0,bin=0;
+    unsigned long long cpu_ns=0,gpu_ns=0,concurrent=0,stolen=0;
+    unsigned long long matched=0,verified=0,submitted=0,reordered=0,high=0;
+    unsigned long long start=0,resume=0;
+    /* Compare elapsed hybrid work against the serial CPU cost for those
+     * same resources. CPU helpers already check independent streams once.
+     * Only GPU candidates in a measured window need a reference replay. */
+    LIST_HEAD(reference);
+    const char *warm=getenv("WIMLIB_GPU_VERIFY_WARM");
+    int cached=choose && warm && !strcmp(warm,"1");
+    unsigned long long next_probe=cached?32:0,probe_start=0,helper_ns=0;
+    unsigned long long window_bytes=0,measured=0;
+    unsigned probe_left=0,rotation=0;
+    int probing=0;
+    for(int j=0;j<3;j++)INIT_LIST_HEAD(&bins[j]);
+    ret=sort_blob_list_by_sequential_order(list,offsetof(struct blob_descriptor,extraction_list));
+    /* Each descriptor belongs to exactly one list. Never subdivide a shared
+     * resource. Preserve file order within each size class. */
+    if(!ret)for(struct list_head *p=list->next,*next;p!=list;p=next){
+        next=p->next;
+        struct blob_descriptor *b=list_entry(p,struct blob_descriptor,extraction_list);
+        if(eligible77(b,limit))
+            list_move_tail(p,&bins[b->size<=32768?0:b->size<=131072?1:2]);
+        else if(b->blob_location==BLOB_IN_WIM && b->size &&
+                b->size==b->rdesc->uncompressed_size && b->size<=(64u<<20))
+            list_move_tail(p,&independent);
+    }
+    while(!ret){
+        unsigned capacity=resident_capacity(g),depth=resident_depth(g);
+        if(depth>ceiling)depth=ceiling;
+        /* Retire any completed job. Only the caller touches progress, file
+         * handles and lists. A sequence gap is diagnostic, never a barrier. */
+        for(unsigned i=0;i<allocated && !ret;i++){
+            struct verify76 *q=slots[i];
+            if(!q->active || !wgpu_team_ready(q->team))continue;
+            wgpu_team_wait(q->team);
+            q->active=0;active--;
+
+            if(q->sequence<high)reordered++;
+            else high=q->sequence;
             if(q->failed){
-                failed=1;
-                list_splice_tail(&pending,list);
-                fwprintf(stderr,L"[resident] device failure, remaining streams on CPU\n");
-                break;
-            }
-            if(bytes && elapsed){
-                concurrent+=bytes;
-                LIVE_ADD(LV_VCPU,bytes);
-                /* Match the next CPU portion to the measured GPU interval. */
-                double estimate=(double)bytes*q->busy/elapsed;
-                target=(target+(unsigned long long)(estimate>(64u<<20)?(64u<<20):estimate))/2;
-                if(target<(1u<<20))target=1u<<20;
+                failed=stop=1;
+                list_splice_tail(&q->pending,list);
+                fwprintf(stderr,L"[resident] device failure, returning pending work to CPU\n");
+                continue;
             }
             ret=flush76(q,ctx);
             if(ret)break;
-            if(probe){
-                /* Verify identical streams twice, publish CPU progress once.
-                 * Charge input preparation to GPU and include remaining pacing delays. */
-                start=wgpu_now();
-                ret=cpu77(&pending,ctx);
+            list_splice_tail(&q->pending,probing?&reference:list);
+        }
+        if(probing && !active && (!probe_left || stop) && !ret){
+            if(!list_empty(&reference)){
+                unsigned long long before=wgpu_now();
+                if(start){
+                    unsigned duty=resident_duty(g);
+                    resume=before+(before-start)*(100-duty)/duty;
+                    start=0;
+                }
+                ret=cpu77(&reference,ctx);
                 if(ret)break;
-                unsigned long long cost=wgpu_now()-start;
-                cpu_ns+=cost;gpu_ns+=scheduled+io;samples++;
-                slow=scheduled+io>=cost?slow+1:0;
-                if((samples==3 && gpu_ns>=cpu_ns) || slow>=3)break;
-            }else list_splice_tail(&pending,list);
-            round++;
+                INIT_LIST_HEAD(&reference);
+                unsigned long long cost=helper_ns+wgpu_now()-before;
+                unsigned long long elapsed=before-probe_start;
+                if(!failed && elapsed && cost){
+                    cpu_ns+=cost;gpu_ns+=elapsed;samples++;measured+=window_bytes;
+                    slow=(double)elapsed>1.03*cost?slow+1:0;
+                    fwprintf(stderr,L"[verify-window] bytes=%llu cpuNs=%llu hybridNs=%llu helperNs=%llu slow=%u\n",
+                        window_bytes,cost,elapsed,helper_ns,slow);
+                    if(slow>=3 || (samples==3 && (double)gpu_ns>1.08*cpu_ns))stop=1;
+                }
+            }
+            probing=0;
+            next_probe=submitted+(samples<3 && !cached?12:32);
         }
-        list_splice_tail(&independent,list);
-        list_splice_tail(&candidates,list);
-        wgpu_team_free(team);
-        fwprintf(stderr,L"[resident-choice] mode=%ls samples=%u cpuNs=%llu gpuNs=%llu concurrentBytes=%llu limitKiB=%u\n",
-            failed?L"fallback":compare?L"crosscheck":!choose?L"forced":
-            (samples<3 || slow>=3 || !round || (samples==3 && gpu_ns>=cpu_ns))?L"cpu":L"hybrid",
-            samples,cpu_ns,gpu_ns,concurrent,limit/1024);
-        q->crosscheck=compare;
-        fwprintf(stderr,L"[resident] streams=%llu verified=%llu crosscheck=%d failed=%d totalBytes=%llu\n",
-                 q->matched,q->verified,q->crosscheck,failed,
-                 (unsigned long long)ctx->progress->verify_streams.total_bytes);
-        if(!ret && compare && (!q->matched || failed)){
-            fwprintf(stderr,L"[resident] cross-check requires a working GPU and eligible resources\n");
-            ret=WIMLIB_ERR_UNSUPPORTED;
+        /* Release idle high-water slots after pressure reduces the target.
+         * A child folds its counters into lane zero only when it is idle. */
+        if(!active)while(allocated>depth && allocated>1){
+            struct verify76 *q=slots[--allocated];
+            matched+=q->matched;verified+=q->verified;
+            wgpu_team_free(q->team);resident_close(q->gpu);FREE(q);
         }
+        bin=0;
+        unsigned first_bin=probing?rotation%3:0;
+        while(bin<3 && list_empty(&bins[(bin+first_bin)%3]))bin++;
+        if(bin<3)bin=(bin+first_bin)%3;
+        if(bin==3 && probing){probe_left=0;if(!active)continue;}
+        if(ret || (!active && (stop || bin==3)))break;
+        /* Pace the union of busy intervals, not each queue independently.
+         * Bound bursts and drain before a calibration batch or cooldown. */
+        unsigned long long now=wgpu_now();
+        int due=choose && !probing && submitted>=next_probe;
+        if(!active && start){
+            unsigned duty=resident_duty(g);
+            resume=now+(now-start)*(100-duty)/duty;
+            start=0;
+        }
+        if(!stop && due && !active && now>=resume){
+            /* Bound duplicate reference work even at depth eight. */
+            probing=1;probe_left=depth<3?depth:3;probe_start=now;
+            window_bytes=helper_ns=0;
+            continue;
+        }
+        if(probing && active && (active>=depth || now-start>=250000000ULL))
+            probe_left=0;
+        if(!stop && bin<3 && active<depth && now>=resume && !due &&
+           (!probing || probe_left) && (!active || now-start<250000000ULL)){
+            unsigned i=0;
+            while(i<allocated && slots[i]->active)i++;
+            if(i==allocated){
+                struct verify76 *q=CALLOC(1,sizeof(*q));
+                if(q){
+                    q->team=wgpu_team_create();
+                    wgpu_team_watch(q->team);
+                    q->gpu=i?(q->team?resident_lane(g):NULL):g;
+                }
+                if(!q || !q->gpu){
+                    if(q){wgpu_team_free(q->team);FREE(q);}
+                    ceiling=i;
+                    if(!i)failed=stop=1;
+                    continue;
+                }
+                slots[allocated++]=q;
+            }
+            struct verify76 *q=slots[i];
+            q->capacity=capacity;q->crosscheck=compare || probing;
+            INIT_LIST_HEAD(&q->pending);
+            while(!list_empty(&bins[bin])){
+                struct list_head *p=bins[bin].next;
+                unsigned before=q->b.streams;
+                if(queue76(q,list_entry(p,struct blob_descriptor,extraction_list)))break;
+                list_move_tail(p,before==q->b.streams?list:&q->pending);
+            }
+            if(!q->b.streams)continue;
+            if(probing){
+                probe_left--;rotation=bin+1;
+                window_bytes+=q->b.output;
+            }
+            if(!active)start=wgpu_now();
+            q->sequence=++submitted;q->active=1;
+            wgpu_team_start(q->team,dispatch77,q,1,1);
+            if(++active>peak)peak=active;
+            continue;
+        }
+        if(!stop && (!probing || active)){
+            LIST_HEAD(cpu);
+            unsigned long long bytes=0;
+            struct list_head *src=&independent;
+            /* Steal only unsubmitted work, leaving the current GPU bin
+             * untouched until independent CPU resources are exhausted. */
+            if(list_empty(src) && bin<3 && active && !compare && !probing)src=&bins[bin];
+            while(!list_empty(src) && bytes<(8u<<20)){
+                struct blob_descriptor *b=list_entry(src->next,struct blob_descriptor,extraction_list);
+                if(bytes+b->size>(64u<<20))break;
+                bytes+=b->size;
+                list_move_tail(src->next,&cpu);
+            }
+            if(bytes){
+                unsigned long long before=wgpu_now();
+                ret=cpu77(&cpu,ctx);
+                if(probing){helper_ns+=wgpu_now()-before;window_bytes+=bytes;}
+                if(src!=&independent)stolen+=bytes;
+                if(active){concurrent+=bytes;LIVE_ADD(LV_VCPU,bytes);}
+                continue;
+            }
+        }
+        if(active){
+            struct decode_lanes *teams[8];
+            unsigned n=0;
+            for(unsigned i=0;i<allocated;i++)if(slots[i]->active)teams[n++]=slots[i]->team;
+            wgpu_wait_any(teams,n);
+        }else resident_pause(1);
+    }
+    /* Join even on cancellation or digest failure before releasing memory.
+     * Child queues share the parent's program and context. */
+    for(unsigned i=0;i<allocated;i++)if(slots[i]->active)wgpu_team_wait(slots[i]->team);
+    while(allocated){
+        struct verify76 *q=slots[--allocated];
+        wgpu_team_free(q->team);
+        matched+=q->matched;verified+=q->verified;
+        if(q->gpu!=g)resident_close(q->gpu);
         FREE(q);
-    }else if(compare)ret=WIMLIB_ERR_NOMEM;
+    }
+    list_splice_tail(&independent,list);
+    for(int i=0;i<3;i++)list_splice_tail(&bins[i],list);
+    fwprintf(stderr,L"[verify-policy] warm=%d measuredBytes=%llu slow=%u\n",cached,measured,slow);
+    fwprintf(stderr,L"[resident-queue] peak=%u submitted=%llu reordered=%llu stolenBytes=%llu\n",
+        peak,submitted,reordered,stolen);
+    fwprintf(stderr,L"[resident-choice] mode=%ls samples=%u cpuNs=%llu gpuNs=%llu concurrentBytes=%llu limitKiB=%u\n",
+        failed?L"fallback":compare?L"crosscheck":!choose?L"forced":
+        stop?L"cpu":!submitted?L"unavailable":L"hybrid",samples,cpu_ns,gpu_ns,concurrent,limit/1024);
+    fwprintf(stderr,L"[resident] streams=%llu verified=%llu crosscheck=%d failed=%d totalBytes=%llu\n",
+        matched,verified,compare,failed,(unsigned long long)ctx->progress->verify_streams.total_bytes);
+    if(!ret && compare && (!matched || failed))ret=WIMLIB_ERR_UNSUPPORTED;
     resident_close(g);
     return ret;
 }

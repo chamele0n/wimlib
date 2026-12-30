@@ -17,7 +17,7 @@ AM_CFLAGS	= -std=gnu99 $(PLATFORM_CFLAGS) -fno-common	\
 
 AM_LDFLAGS	= $(PLATFORM_LDFLAGS)
 
-EXTRA_DIST	= tests/verify-scheduler.c tests/verify-pressure.c tests/gpu-resident.c README.md README.WINDOWS.md NEWS.md		\
+EXTRA_DIST	= tests/integrity-pipeline.c tests/verify-scheduler.c tests/verify-pressure.c tests/gpu-resident.c README.md README.WINDOWS.md NEWS.md		\
 		  COPYING COPYING.GPLv3	COPYING.LGPL		\
 		  examples					\
 		  tools/get-version-number.sh tools/windows-build.sh
@@ -169,7 +169,7 @@ endif
 
 if WINDOWS_NATIVE_BUILD
 libwim_la_SOURCES += src/adaptive.c src/live.h src/adaptive.h src/adaptive_policy.h \
-                     src/lzx_gpu.c src/lzx_gpu.h src/gpu_resident.h src/verify_resident.h src/gpu_io.h src/wimboot.c			\
+                     src/lzx_gpu.c src/lzx_gpu.h src/gpu_resident.h src/integrity_group.h src/verify_resident.h src/gpu_io.h src/wimboot.c			\
 		     src/win32_common.c			\
 		     src/win32_apply.c			\
 		     src/win32_capture.c		\

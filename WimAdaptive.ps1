@@ -6,8 +6,8 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
     if($Adaptive -and $mode -eq 'Manual'){throw 'Choose -Adaptive or -Profile Manual.'}
     $enabled=$mode -ne 'Manual'
     $controls=@($Bound.Keys)
-    if($Bound['ResidentVerify'] -or $Bound['AutoVerify'] -or $Bound['CrossCheck'] -or $Bound['AdaptiveVerify']){
-        $controls=@($controls -notmatch '^(Max(Cpu|Gpu|Ram|Vram)Percent|HighSamples|(Gpu|Ram|Vram)HighSamples)$')
+    if($Bound['WimlibV7Path'] -or $Bound['GpuPreset'] -or $Bound['ResidentVerify'] -or $Bound['AutoVerify'] -or $Bound['CrossCheck'] -or $Bound['AdaptiveVerify']){
+        $controls=@($controls -notmatch '^(Max(Cpu|Gpu|Ram|Vram)Percent|HighSamples|(Gpu|Ram|Vram)HighSamples|DisableNvml)$')
     }
     if(!$enabled -and ($controls -match '^(MaxThreads|MinThreads|Max(Cpu|Gpu|Ram|Vram)Percent|.*HighSamples|TuneSeconds|MonitorInterval|SteadyInterval|MemoryCooldownSec|MaxWorkerStep|RampPercent|DisableNvml|EmergencySamples|RecoverySamples|RecoveryCooldownSec|MinGainPercent|Reserve(Ram|Vram)GB)$')){
         throw 'Resource controls require -Adaptive or a non-manual profile.'
@@ -50,7 +50,7 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
         try {
             $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
                 Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
-            $key="V7.7|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
+            $key="V7.9|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
         } catch {Write-Verbose "Profile cache disabled. $($_.Exception.Message)"}
     }
     [pscustomobject]@{Enabled=$enabled;Profile=$mode;Ceiling=$threads;Vars=$vars;CacheKey=$key;Quality=$q;Layout=$fmt}
