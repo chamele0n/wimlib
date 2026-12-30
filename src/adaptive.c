@@ -125,20 +125,100 @@ static int setting_int(const char *key,int def,int low,int high)
     return *end || n<low || n>high ? def : (int)n;
 }
 #define SET(key,d,l,h) setting_int("WIMLIB_GPU_" #key,d,l,h)
+/* Verification is serial at the callback boundary. Poll only on that
+ * thread between batches, independently of compression control. */
+static _Thread_local struct verify_policy {
+    unsigned limit, target, trial_target, hot, healthy, trial, cooldown, cpu_high, ram_high;
+    ULONGLONG clock, total, idle, bytes, last_bytes;
+    double previous, sum;
+} verifier;
+
+static int system_times(ULONGLONG *total, ULONGLONG *idle)
+{
+    FILETIME i,k,u;
+    if(!GetSystemTimes(&i,&k,&u))return 0;
+    *total=ticks(k)+ticks(u);*idle=ticks(i);
+    return 1;
+}
+void verify_control_begin(void)
+{
+    memset(&verifier,0,sizeof(verifier));
+    if(!SET(VERIFY_AUTO,0,0,1) || !SET(PARALLEL_DECODE,0,0,1))return;
+    if(!system_times(&verifier.total,&verifier.idle))return;
+    verifier.limit=SET(DECODERS,4,1,16);
+    verifier.target=verifier.limit<4?verifier.limit:4;
+    verifier.cpu_high=SET(MAX_CPU,85,10,100);
+    verifier.ram_high=SET(MAX_RAM,75,10,100);
+    verifier.clock=GetTickCount64();
+    LIVE_SET(LV_STATE,5);
+}
+void verify_control_end(void)
+{
+    verifier.target=0;
+    LIVE_SET(LV_STATE,0);
+}
+static unsigned verify_target(void)
+{
+    struct verify_policy *v=&verifier;
+    ULONGLONG now=GetTickCount64(),total,idle;
+    if(now-v->clock<1000)return v->target;
+    MEMORYSTATUSEX mem={0};mem.dwLength=sizeof(mem);
+    if(!system_times(&total,&idle) || !GlobalMemoryStatusEx(&mem) ||
+       total<=v->total || idle<v->idle || idle-v->idle>total-v->total){
+        v->healthy=v->hot=0;
+        return v->target;
+    }
+    double cpu=100.0*(1.0-(double)(idle-v->idle)/(total-v->total));
+    double rate=(double)(v->bytes-v->last_bytes)*1000.0/(now-v->clock)/1048576;
+    v->clock=now;v->last_bytes=v->bytes;v->idle=idle;v->total=total;
+    int high=cpu>=v->cpu_high || mem.dwMemoryLoad>=v->ram_high;
+    v->hot=high?v->hot+1:0;
+    v->healthy=cpu<v->cpu_high-5 && mem.dwMemoryLoad<v->ram_high-5 && rate>0?v->healthy+1:0;
+    if(v->cooldown)v->cooldown--;
+    if(v->hot>=3){
+        if(v->target>1)v->target--;
+        v->hot=v->trial=0;v->cooldown=5;
+    }else if(!high && v->trial){
+        v->sum+=rate;
+        if(!--v->trial){
+            double gain=100*(v->sum/(3*v->previous)-1);
+            LIVE_SET(LV_GAIN,(LONG64)gain);
+            if(gain<2){v->target=v->trial_target;v->cooldown=5;}
+            v->healthy=0;
+        }
+    }else if(v->healthy>=2 && v->target<v->limit && !v->cooldown){
+        v->trial_target=v->target;
+        v->target+=v->limit-v->target>=2?2:1;
+        v->trial=3;v->sum=0;v->previous=rate;v->healthy=0;
+    }
+    LIVE_SET(LV_STATE,v->hot?3:v->trial?2:5);
+    fwprintf(stderr,L"[verify-auto] cpu=%.2f ram=%lu MiBps=%.2f target=%u trial=%u\n",
+             cpu,(unsigned long)mem.dwMemoryLoad,rate,v->target,v->trial);
+    return v->target;
+}
+void verify_advance(unsigned long long bytes){if(verifier.target)verifier.bytes+=bytes;}
+int wgpu_result_room(void)
+{
+    MEMORYSTATUSEX m={0};m.dwLength=sizeof(m);
+    ULONGLONG need=(ULONGLONG)SET(BATCH,64,1,2048)*384*1024;
+    return GlobalMemoryStatusEx(&m) && m.dwMemoryLoad<(DWORD)SET(MAX_RAM,75,10,100) &&
+        m.ullAvailPhys>need+1048576ULL*SET(RESERVE_RAM,256,0,1048576);
+}
 unsigned tune_capacity(void)
 {
-    return SET(DECODERS,4,1,8);
+    return SET(DECODERS,4,1,16);
 }
 unsigned tune_decoders(void)
 {
+    if(verifier.target)return verify_target();
     if(current) return (unsigned)InterlockedCompareExchange(&current->decoder,0,0);
-    return SET(DECODERS,4,1,8);
+    return SET(DECODERS,4,1,16);
 }
 static void publish(struct tuning *t)
 {
     struct knobs p=t->c.now;
     AcquireSRWLockExclusive(&t->lock);
-    t->published=(struct tune_state){p.workers,p.lanes,p.batch,p.pool};
+    t->published=(struct tune_state){p.workers,p.lanes,p.batch,p.pool,p.depth};
     InterlockedExchange(&t->decoder,p.decode);
     InterlockedExchange(&t->dirty,1);
     ReleaseSRWLockExclusive(&t->lock);
@@ -380,6 +460,7 @@ static double metric(struct sensors *s,int which,int report)
                  paths[which],(unsigned long)rc,count,matched);
     return value;
 }
+static ULONGLONG process_ticks(void);
 static DWORD WINAPI monitor(void *arg)
 {
     struct tuning *t=arg;
@@ -409,6 +490,8 @@ static DWORD WINAPI monitor(void *arg)
     fwprintf(stderr,L"[adaptive] device=%hs adapter=%ls dxgi=%d pdh=%d\n",
              t->name,s.token[0]?s.token:L"unknown",s.adapter!=NULL,s.query!=NULL);
     for(int i=0;i<3;i++) (void)meter_sample(&t->meter[i]);
+    SYSTEM_INFO cores;GetSystemInfo(&cores);
+    ULONGLONG prior_cpu=process_ticks();
     ULONGLONG last=GetTickCount64();
     LONG64 bytes=InterlockedCompareExchange64(&t->bytes,0,0);
     while(WaitForSingleObject(t->stop,1000)==WAIT_TIMEOUT){
@@ -473,15 +556,28 @@ static DWORD WINAPI monitor(void *arg)
         double use[TUNE_COUNT];
         for(int i=0;i<TUNE_COUNT;i++)
             use[i]=100.0*InterlockedExchange64(&t->timings[i],0)/span;
+        ULONGLONG cpu_ticks=process_ticks();
+        double external=-1;
+        if(x[CPU]>=0 && prior_cpu && cpu_ticks>=prior_cpu && span>0){
+            external=x[CPU]-1e4*(cpu_ticks-prior_cpu)/(span*cores.dwNumberOfProcessors);
+            if(external<0)external=0;
+        }
+        prior_cpu=cpu_ticks;
         struct sample sample={{x[CPU],x[GPU],ram,vram},x[AVAILABLE],free_video,
             x[PAGEOUT],x[COMMIT],rate,InterlockedExchange(&t->failure,0),
             meter_sample(&t->meter[FEED_IDLE]),meter_sample(&t->meter[PARSER_IDLE]),
-            meter_sample(&t->meter[ORDER_WAIT]),use[TRANSFER]/t->c.now.lanes,use[DECODE_TIME]};
+            meter_sample(&t->meter[ORDER_WAIT]),use[TRANSFER]/t->c.now.lanes,use[DECODE_TIME],
+            use[BUFFER_WAIT]/t->c.now.lanes,external};
         struct knobs before=t->c.now;
         const char *why=control_step(&t->c,&sample);
         struct knobs p=t->c.now;
         if(memcmp(&before,&p,sizeof(p))) publish(t);
-        fwprintf(stderr,L"[adaptive] tick=%d action=%hs MiBps=%.2f cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f availableMiB=%.1f commitPct=%.2f pagesOut=%.2f pageReads=%.2f dedicatedMiB=%.1f sharedMiB=%.1f budgetMiB=%.1f processVideoMiB=%.1f privateMiB=%.1f processorQueue=%.1f peakCore=%.1f diskReadSec=%.6f diskWriteSec=%.6f diskQueue=%.2f previous=%d workers=%d lanes=%d pool=%d batch=%d decode=%d pipeline=%ld gpuSource=%hs memorySource=%hs cpuAction=%hs gpuAction=%hs decodeAction=%hs memoryAction=%hs interval=%d baseline=%d workerCost=%.3f feedIdle=%.2f parserIdle=%.2f outputWait=%.2f transferPct=%.2f decodeBusy=%.2f priorBatch=%d settling=%d trial=%d history=%d warmRequest=%d\n",
+        int probing=0;
+        for(int axis=0;axis<AXES;axis++)probing|=t->c.axis[axis].trial;
+        int state=t->c.contention>=3?4:probing?2:
+            t->c.axis[WORKERS].cool || t->c.axis[MEMORY].cool || t->c.axis[RESULTS].cool?3:1;
+        LIVE_SET(LV_STATE,state);LIVE_SET(LV_GAIN,(LONG64)t->c.gain_pct);
+        fwprintf(stderr,L"[adaptive] tick=%d action=%hs MiBps=%.2f cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f availableMiB=%.1f commitPct=%.2f pagesOut=%.2f pageReads=%.2f dedicatedMiB=%.1f sharedMiB=%.1f budgetMiB=%.1f processVideoMiB=%.1f privateMiB=%.1f processorQueue=%.1f peakCore=%.1f diskReadSec=%.6f diskWriteSec=%.6f diskQueue=%.2f previous=%d workers=%d lanes=%d pool=%d batch=%d decode=%d pipeline=%ld gpuSource=%hs memorySource=%hs cpuAction=%hs gpuAction=%hs decodeAction=%hs memoryAction=%hs interval=%d baseline=%d workerCost=%.3f feedIdle=%.2f parserIdle=%.2f outputWait=%.2f transferPct=%.2f decodeBusy=%.2f priorBatch=%d settling=%d trial=%d history=%d warmRequest=%d resultDepth=%d bufferWait=%.2f externalCpu=%.2f state=%d gainPct=%.2f rejected=%d bufferAction=%hs\n",
             t->c.seconds,why,rate,x[CPU],x[GPU],ram,vram,x[AVAILABLE],x[COMMIT],
             x[PAGEOUT],x[READS],x[DEDICATED],x[SHARED],budget,used,x[PRIVATE_BYTES],
             x[READY],x[UTILITY],x[READ_LATENCY],x[WRITE_LATENCY],x[DISK_QUEUE],
@@ -489,8 +585,8 @@ static DWORD WINAPI monitor(void *arg)
             t->c.axis[0].reason,t->c.axis[1].reason,t->c.axis[2].reason,t->c.axis[3].reason,
             period(&t->c),t->c.cfg.baseline,t->c.cost,sample.feed_idle,sample.parser_idle,
             sample.output_wait,sample.transfer,sample.decoding,before.batch,t->c.settle,
-            t->c.axis[0].trial || t->c.axis[1].trial || t->c.axis[2].trial || t->c.axis[3].trial,
-            t->c.history,t->c.cfg.warm);
+            probing,t->c.history,t->c.cfg.warm,p.depth,sample.buffer_wait,external,
+            state,t->c.gain_pct,t->c.axis[WORKERS].rejected,t->c.axis[RESULTS].reason);
     }
     nv_close(&nv);
     if(s.query) PdhCloseQuery(s.query);
@@ -508,10 +604,13 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
     struct limits l={0};
     l.hi=lesser((int)workers,SET(MAX_THREADS,64,1,64));
     l.lo=lesser(l.hi,SET(MIN_THREADS,4,1,64));
+    l.depth=SET(RESULTS,1,1,4);
+    l.explore=SET(EXPLORE,0,0,1);
+    l.rejected=SET(REJECTED,0,0,64);
     l.lanes=lanes;l.pool=pool;l.batch=batch;
     t->pipeline=InterlockedIncrement(&sequence);
     l.work=lesser(l.batch,SET(WORK,4,1,256));
-    l.decode=SET(PARALLEL_DECODE,0,0,1)?SET(DECODERS,4,1,8):1;
+    l.decode=SET(PARALLEL_DECODE,0,0,1)?SET(DECODERS,4,1,16):1;
     l.max_step=SET(MAX_STEP,8,1,8);
     l.aggression=SET(AGGRESSION,100,25,150);
     l.steady=SET(STEADY,15,2,120);
@@ -562,6 +661,7 @@ void tune_stop(struct tuning *t)
     if(!t) return;
     SetEvent(t->stop);
     WaitForSingleObject(t->thread,INFINITE);
+    LIVE_SET(LV_STATE,0);
     if(current==t) current=t->previous;
     CloseHandle(t->thread);
     CloseHandle(t->stop);
@@ -670,7 +770,7 @@ static DWORD WINAPI live_main(void *unused)
             }
         }
         double proc=cpu0 && cpu1>=cpu0?share(cpu1-cpu0,dt*1e7*cores):-1;
-        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld\n",
+        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld resultDepth=%lld resultFree=%lld resultUsed=%lld bufferWaitMs=%.2f inFlight=%lld batchesSec=%.2f latencyUs=%.2f jobsSec=%.2f decoderActive=%lld decoderUse=%.2f verifyQueue=%lld externalCpu=%.2f controller=%lld gainPct=%lld\n",
             now,stop,cpu,gpu,ram,pressure,
             priv,proc,read<0?-1:read/1048576,write<0?-1:write/1048576,
             v[LV_TARGET],v[LV_WORKERS],v[LV_ACTIVE],v[LV_LANES],v[LV_BATCH],v[LV_DEC],
@@ -682,7 +782,12 @@ static DWORD WINAPI live_main(void *unused)
             meter_sample(&live_meters[PARSER_IDLE]),meter_sample(&live_meters[FEED_IDLE]),
             meter_sample(&live_meters[ORDER_WAIT]),
             share(d[LV_WAIT],ns*v[LV_LANES]),share(d[LV_HELD],ns*v[LV_LANES]),
-            d[LV_DONE]/scale,v[LV_DECODE],v[LV_VERIFY],v[LV_DONE]);
+            d[LV_DONE]/scale,v[LV_DECODE],v[LV_VERIFY],v[LV_DONE],
+            v[LV_DEPTH],v[LV_SLOTS]>v[LV_OCCUPIED]+v[LV_FLIGHT]?v[LV_SLOTS]-v[LV_OCCUPIED]-v[LV_FLIGHT]:0,
+            v[LV_OCCUPIED],d[LV_HELD]/1e6,v[LV_FLIGHT],d[LV_BATCHES]/dt,
+            d[LV_JOBS]>0?d[LV_LATENCY]/(1000.0*d[LV_JOBS]):0,d[LV_JOBS]/dt,
+            v[LV_DEC_ACTIVE],share(d[LV_DEC_NS],ns*v[LV_DEC]),v[LV_VERIFY_Q],
+            cpu<0 || proc<0?-1:cpu>proc?cpu-proc:0,v[LV_STATE],v[LV_GAIN]);
         fflush(stderr);
         last=now;cpu0=cpu1;
         if(stop)break;

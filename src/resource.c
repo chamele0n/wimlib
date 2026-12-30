@@ -31,6 +31,7 @@
 #include <stdlib.h>
 
 #include "gpu_io.h"
+#include "lzx_gpu.h"
 #include "adaptive.h"
 #include "wimlib/alloca.h"
 #include "wimlib/assert.h"
@@ -90,11 +91,12 @@ struct data_range {
 /* V7 opt-in decoder for complete, independent 32 KiB LZX chunks.
  * Keep I/O, callbacks, hashing, and error propagation on the caller. */
 struct decode_batch {
-	struct wimlib_decompressor *decoder[8];
+	struct wimlib_decompressor *decoder[16];
 	unsigned count, capacity;
-	int error[8];
+	int error[16];
+    struct decode_lanes *team;
 	unsigned width, limit;
-    u32 offsets[65];
+    u32 offsets[257];
     u8 *decoded;
     u8 compressed[];
 };
@@ -103,7 +105,9 @@ static void
 decode_lane(void *arg, unsigned lane)
 {
 	struct decode_batch *b = arg;
-	b->error[lane] = 0;
+	unsigned long long start=LIVE_ENABLED ? wgpu_now() : 0;
+    LIVE_ADD(LV_DEC_ACTIVE,1);
+    b->error[lane] = 0;
 	for (unsigned i = lane; i < b->width; i += b->count) {
 		u32 len = b->offsets[i+1] - b->offsets[i];
 		const u8 *src = b->compressed + b->offsets[i];
@@ -112,9 +116,11 @@ decode_lane(void *arg, unsigned lane)
 			memcpy(dst, src, len);
 		else if (wimlib_decompress(src, len, dst, 32768, b->decoder[lane])) {
 			b->error[lane] = WIMLIB_ERR_DECOMPRESSION;
-			return;
-		}
-	}
+            break;
+        }
+    }
+    LIVE_ADD(LV_DEC_ACTIVE,-1);
+    if(start)LIVE_ADD(LV_DEC_NS,wgpu_now()-start);
 }
 #endif
 
@@ -198,6 +204,10 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	struct wimlib_decompressor *decompressor = NULL;
 #ifdef _WIN32
 	struct decode_batch *batch = NULL;
+    u8 *prior=NULL;
+    unsigned pending=0;
+    const char *pipeline=getenv("WIMLIB_GPU_OVERLAP");
+    bool overlap=pipeline && !strcmp(pipeline,"1");
 #endif
 
 	/* Sanity checks  */
@@ -454,10 +464,11 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 		if (parallel && !strcmp(parallel, "1")) {
 			const char *hint=getenv("WIMLIB_GPU_DECODE_BATCH");
             unsigned width=hint?(unsigned)strtoul(hint,NULL,10):16;
-            if(width!=8 && width!=32 && width!=64)width=16;
-            batch = MALLOC(sizeof(*batch)+2*width*32768);
+            if(width!=8 && width!=32 && width!=64 && width!=128 && width!=256)width=16;
+            batch = MALLOC(sizeof(*batch)+(overlap?3:2)*width*32768);
 			if (batch) {
-				batch->limit=width;
+				batch->team=NULL;
+                batch->limit=width;
                 batch->decoded=batch->compressed+width*32768;
                 batch->decoder[0] = decompressor;
 				batch->capacity = tune_capacity();
@@ -499,9 +510,18 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 			}
 			unsigned long long tick = wgpu_io_start();
 			unsigned requested = tune_decoders();
-			batch->count = min(batch->capacity, requested);
+			batch->count = min(width,min(batch->capacity, requested));
 			LIVE_SET(LV_DEC,batch->count);
-            wgpu_decode_n(decode_lane, batch, batch->count);
+            if(!batch->team)batch->team=wgpu_team_create();
+            wgpu_team_start(batch->team,decode_lane,batch,batch->count,pending!=0);
+            ret=0;
+            for(unsigned k=0;k<pending && !ret;k++){
+                ret=consume_chunk(cb,prior+k*32768,32768);
+                LIVE_ADD(LV_VERIFY_Q,-1);
+            }
+            wgpu_team_wait(batch->team);
+            if(ret)goto out_cleanup;
+            pending=0;
 			if (tick) tune_decode_time(wgpu_io_start() - tick);
 			wgpu_io_stop(2, tick);
 			for (unsigned k = 0; k < batch->count; k++) {
@@ -509,8 +529,15 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 				if (ret)
 					goto out_cleanup;
 			}
-			for (unsigned k = 0; k < width; k++) {
-				ret = consume_chunk(cb, batch->decoded + k * 32768, 32768);
+            /* Always drain before the serial tail or partial last chunk. */
+            if(overlap && last_needed_chunk-i-width>=8){
+                pending=width;
+                LIVE_SET(LV_VERIFY_Q,pending);
+                prior=batch->decoded;
+                u8 *first=batch->compressed+batch->limit*32768;
+                batch->decoded=prior==first ? first+batch->limit*32768 : first;
+            } else for (unsigned k = 0; k < width; k++) {
+                ret = consume_chunk(cb, batch->decoded + k * 32768, 32768);
 				if (ret)
 					goto out_cleanup;
 			}
@@ -656,8 +683,10 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 out_cleanup:
 #ifdef _WIN32
 	if (batch) {
-		for (unsigned k = 1; k < batch->capacity; k++)
-			wimlib_free_decompressor(batch->decoder[k]);
+        wgpu_team_free(batch->team);
+        LIVE_SET(LV_VERIFY_Q,0);
+        for (unsigned k = 1; k < batch->capacity; k++)
+            wimlib_free_decompressor(batch->decoder[k]);
 		FREE(batch);
 	}
 #endif

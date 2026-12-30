@@ -4,12 +4,23 @@
 #include <assert.h>
 static void record_lane(void *arg,unsigned lane)
 {
-    assert(lane<8);
+    assert(lane<16);
     ((unsigned *)arg)[lane]++;
 }
 
 int main(void)
 {
+    struct decode_lanes *team=wgpu_team_create();
+    assert(team);
+    for(unsigned count=1;count<=16;count++){
+        unsigned first[16]={0},second[16]={0};
+        wgpu_team_start(team,record_lane,first,count,0);
+        wgpu_team_wait(team);
+        wgpu_team_start(team,record_lane,second,count,1);
+        wgpu_team_wait(team);
+        for(unsigned i=0;i<16;i++)assert(first[i]==(i<count) && second[i]==first[i]);
+    }
+    wgpu_team_free(team);
     for(unsigned count=1;count<=8;count++){
         unsigned seen[8]={0};
         wgpu_decode_n(record_lane,seen,count);

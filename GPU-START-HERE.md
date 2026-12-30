@@ -1,4 +1,4 @@
-# V7.4 Windows x64 GPU experiments
+# V7.5 Windows x64 GPU experiments
 
 Use a fresh folder without spaces. Keep each executable with its own DLLs.
 These examples use Windows PowerShell 5.1 and the MSYS2 CLANG64 setup from
@@ -6,9 +6,102 @@ V6. Install the vendor's OpenCL GPU runtime. The standard build does not
 require the CUDA toolkit. The executable defaults to CPU compression outside
 the benchmark scripts. All experimental modes produce normal LZX streams.
 
+## V7.5 test sequence
+
+Use the build instructions below. Before publishing, run the following once
+from elevated Windows PowerShell in this folder. It keeps the existing
+**wimlib GPU** category and registers **wimlib GPU Pipeline** alongside it.
+
+    .\WimPerfMon.ps1 -Install
+
+In a fresh Windows PowerShell window in the same folder run the probe, then
+the small validation tests. Keep the build and all DLLs together.
+
+    .\Test-WimPerfMon.ps1 -Seconds 15
+    $smoke = @{
+        MiB=16; Threads=4; Quality='Short'; Layout='Compact'; Backend='OpenCL'
+        CheckLinks=$true; FullValidation=$true; DiscardTestData=$true
+    }
+    .\Test-WimGpu.ps1 @smoke -ResultBuffers 2 -Avx2Parser -PackOffsets
+    .\Test-WimGpu.ps1 @smoke -ResultBuffers 2 -GpuRank -GpuParse
+
+Confirm OpenCL coverage, valid links and matching extracted bytes. Use
+a new splat for this sequence. It already includes both monitoring switches.
+Keep the first run at one slot per lane. V7.5 also changes decoder work reuse,
+so retain the V7.4 binary for historical comparisons.
+
+    $v75 = @{
+        SourceWim='E:\sources\install.wim'; Threads=20; BatchChunks=64
+        Buffers=3; QueueDepth=8; WorkChunks=4; Quality='Short'; Layout='Compact'
+        Backend='OpenCL'; ParallelDecode=$true; Iterations=1
+        DecodeThreads=4; DecodeBatch=64; VerifyThreads=8; VerifyBatch=64
+        Telemetry=$true; PublishCounters=$true
+    }
+    # Three repeats for a comparison with the V7.4 median.
+    $v75.Iterations=3
+    .\Test-RealWim.ps1 @v75 -ResultBuffers 1
+    $v75.Iterations=1
+    foreach ($slots in 2,3) {
+        .\Test-RealWim.ps1 @v75 -ResultBuffers $slots
+    }
+    .\Test-RealWim.ps1 @v75 -Avx2Parser
+    .\Test-RealWim.ps1 @v75 -GpuRank
+    .\Test-RealWim.ps1 @v75 -GpuRank -GpuParse
+    .\Test-RealWim.ps1 @v75 -Profile Balanced -MinThreads 12 -NoProfileCache -ResultBuffers 3
+    .\Test-RealWim.ps1 @v75 -Profile Balanced -MinThreads 12 -NoProfileCache -ResultBuffers 3 -ExploreWorkers
+
+The patched WIM V7.4 reference with these decoder settings took 58.7485 s
+median export and 86.8992 s median export plus verification in three runs.
+The file was 7634.41 MiB. Keep individual timings and check for slow runs.
+Archive the specific WimReal directory printed for each invocation.
+
+ResultBuffers is the per-lane limit from 1 to 4. Buffers still controls the
+number of dispatch lanes. Extra slots consume host and device memory. Fixed
+dispatch fills slots as needed. Adaptive mode starts at one and tests growth
+after startup when blocked on parser borrowers. Compare bufferWaitMs, jobsSec,
+latencyUs, bytes and elapsed time. Use the smallest depth that helps across
+three repeats. Avx2Parser falls back on unsupported CPUs. GpuRank and GpuParse
+are experimental OpenCL Short Compact options that may change output size.
+The CPU always makes the final LZX coding decisions.
+
+ExploreWorkers permits a single extra worker near the normal growth cutoff
+after five safe samples. Sustained overload still reduces workers. External
+CPU is estimated from total CPU minus process CPU. The controller pauses
+growth under sustained contention. Rejected worker counts can be deferred
+for 60 seconds on the next matching verified warm start.
+
+Test verification separately. Start with the baseline, then vary one option.
+The final 16-thread run is a ceiling test. Repeat winners with Iterations=3.
+
+    $verify75=$v75.Clone()
+    $verify75.Remove('VerifyThreads')
+    $verify75.Remove('VerifyBatch')
+    foreach ($width in 64,128,256) {
+        .\Test-RealWim.ps1 @verify75 -VerifyOnly -VerifyBatch $width -VerifyThreads 8
+    }
+    .\Test-RealWim.ps1 @verify75 -VerifyOnly -VerifyBatch 128 -VerifyThreads 8 -OverlapVerify
+    .\Test-RealWim.ps1 @verify75 -VerifyOnly -VerifyBatch 128 -VerifyThreads 8 -OverlapVerify -AdaptiveVerify
+    .\Test-RealWim.ps1 @verify75 -VerifyOnly -VerifyBatch 128 -VerifyThreads 16 -OverlapVerify -AdaptiveVerify
+
+OverlapVerify enables read-ahead and two decoded buffers on eligible LZX
+resources. Consumption stays in order. Decode timing can include time spent
+checking the preceding batch. AdaptiveVerify samples system CPU and RAM at
+eligible batch boundaries about once per second. It starts with up to four
+workers, needs two healthy intervals to grow, compares three intervals to
+the prior rate and backs off after three hot samples. Both switches imply
+parallel verification. Neither changes the export decoder setting.
+
+In a second window, use Show-WimPerfMon.ps1 -View Buffers or -View Adaptive.
+The extra counters use the same instance as the original group. Controller
+states are 0 inactive, 1 monitoring, 2 trial, 3 pressure or cooldown,
+4 contention and 5 adaptive verification. Gain is the last evaluated change
+in percent. Wait time sums across lanes per interval. Gauge values can miss
+short bursts. Use Live.csv for unscaled values. Compare actual combined
+times and verified bytes before adopting any configuration.
+
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v7.4"
+    Set-Location "$HOME\Desktop\wimlib-v7.5"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -131,8 +224,8 @@ other processes. Use the same background load for comparisons.
   independent nvidia-smi samples when installed. Custom counters require
   explicit registration. Search export stderr for [adaptive] counter and nvml entries.
 - Parallel decoding defaults on for adaptive real WIM runs. -DecodeThreads
-  and -VerifyThreads accept 1 through 8 and default to 4. Verification uses
-  its own fixed decoder count. Do not infer hardware load from GPU coverage.
+  and -VerifyThreads accept 1 through 16 and default to 4. Verification uses
+  its own decoder count, fixed unless -AdaptiveVerify is enabled. Do not infer hardware load from GPU coverage.
 - Test -Layout Adaptive separately. This changes the set of matches and may
   change output size. It chooses Tile for chunks with sufficiently frequent
   repeated samples (-TileThreshold 35) across at least three of four regions, otherwise Compact with selective
@@ -148,7 +241,7 @@ instance. Both work with fixed CPU, fixed GPU, adaptive GPU and verification.
 The separate -Telemetry switch collects NVIDIA data during exports. Supply
 each switch only once, including any settings already in your splat.
 
-The new stable category is **wimlib GPU**. V7.3 registration can stay installed.
+The categories are **wimlib GPU** and **wimlib GPU Pipeline**. V7.3 registration can stay installed.
 Register the new schema once in elevated Windows PowerShell.
 
     .\WimPerfMon.ps1 -Install
@@ -221,12 +314,12 @@ native samples even if a counter write fails.
   wait fractions, not device utilization. Upload and download count submitted
   transfer bytes. On integrated devices some transfers may share memory.
   Timings and point-in-time gauges can fluctuate at transitions.
-- To remove only this schema, close publishers and run the following
+- To remove both categories, including the shared V7.4 category, close publishers and run the following
   from an elevated prompt.
 
     .\WimPerfMon.ps1 -Uninstall
 
-## V7.4 performance comparisons
+## V7.5 performance comparisons
 
 Start with validation and the fixed baseline. Change one setting at a time.
 No performance gain is assumed. Reuse the same WIM, keep telemetry settings
@@ -251,8 +344,8 @@ for repeated anchors and can change size. Use it separately.
 
 Calibrate parallel decoding without exporting any images. The following
 commands verify the original WIM in full. Compare verification.csv times.
-VerifyBatch and DecodeBatch independently select 8, 16 (default), 32 or
-64 chunks. They require parallel decoding. Larger batches use more memory.
+VerifyBatch and DecodeBatch independently select 8, 16 (default), 32, 64,
+128 or 256 chunks. They require parallel decoding. Larger batches use more memory.
 The last partial chunk always follows the original path. VerifyReadMs,
 VerifyDecodeMs and VerifyHashMs in results.csv cover instrumented stream
 processing only. Stages can overlap.
@@ -348,7 +441,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.4-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.5-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 

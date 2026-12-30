@@ -5,6 +5,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define CL_TARGET_OPENCL_VERSION 120
 #include <windows.h>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include "gpu_io.h"
 #include "adaptive.h"
 #include <CL/cl_function_types.h>
@@ -184,6 +187,10 @@ static const char kernel_src[] =
 "                // Chains go nearest first, so shorter later hits cannot win.\n"
 "                uint cost=10u+(32u-clz(i-j));\n"
 "                uint value=score ? 8u*len-min(8u*len,cost) : len;\n"
+"                if(flags & 128u) {\n"
+"                    uint bits=cost+(len>8u ? 4u : 0u);\n"
+"                    value=8u*len-min(8u*len,bits)+(i-j<=16u ? 3u : 0u);\n"
+"                }\n"
 "                if(!nearest) nearest=i-j;\n"
 "                if(flags & 4u) value=len;\n"
 "                best=len;\n"
@@ -215,7 +222,8 @@ static const char kernel_src[] =
 "            }\n"
 "        }\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-"        if(!lengths[lane]) distance=0;\n"
+"        // Retain long or cheap alternatives for the host parser in ranked mode.\n"
+"        if(!lengths[lane] && !((flags&128u) && (winner>=8u || distance<=64u))) distance=0;\n"
 "    }\n"
 "    // Compact output does not need the tile hit count or rank.\n"
 "    if(flags & 8u) {\n"
@@ -553,7 +561,7 @@ static int open_cuda(struct gpu_search *g)
     if(!n || n>=1000) return 0;
     wchar_t *base=wcsrchr(path,L'\\');
     if(!base) return 0;
-    wcscpy(base+1,L"wim-gpu-v7.4.dll");
+    wcscpy(base+1,L"wim-gpu-v7.5.dll");
     g->plugin=LoadLibraryExW(path,NULL,0x900);
     if(!g->plugin) return 0;
     int (*init)(void **,const char *,unsigned,unsigned,unsigned char **,unsigned char **);
@@ -657,6 +665,7 @@ static struct gpu_search *create_gpu(unsigned depth,unsigned *id,int lane)
         if(!g->expanded) goto fail;
     } else if(!g->sparse && layout && !strcmp(layout,"Compact")){
         g->options |= 8u;
+        if(g->quality==1 && flag("WIMLIB_GPU_RANK"))g->options|=128u;
         g->stride=g->quality==2 ? 4*CAP : 2*CAP;
         const char *api=getenv("WIMLIB_GPU_BACKEND");
         if(g->quality==1 && flag("WIMLIB_GPU_PACK15") && (!api || _stricmp(api,"CUDA"))){
@@ -986,6 +995,17 @@ const unsigned char *wgpu_find(struct gpu_search *g,const unsigned char *s,
     }
     if(g->options&64u){
         for(unsigned base=0;base<CAP;base+=16){
+#if defined(__SSE2__) || defined(_M_X64)
+            /* Overlap word 7 so both loads stay inside this 30-byte group. */
+            const unsigned char *p=result+base*15/8;
+            __m128i a=_mm_loadu_si128((const __m128i *)p);
+            __m128i b=_mm_loadu_si128((const __m128i *)(p+14));
+            unsigned bits=_mm_movemask_epi8(_mm_packs_epi16(_mm_srai_epi16(a,15),_mm_srai_epi16(b,15)));
+            unsigned tail=(bits&127u)|((bits>>8)<<7);
+            __m128i mask=_mm_set1_epi16(32767);
+            _mm_storeu_si128((__m128i *)(g->expanded+2*base),_mm_and_si128(a,mask));
+            _mm_storeu_si128((__m128i *)(g->expanded+2*base+14),_mm_and_si128(b,mask));
+#else
             unsigned tail=0;
             for(unsigned k=0;k<15;k++){
                 unsigned short value;
@@ -994,6 +1014,7 @@ const unsigned char *wgpu_find(struct gpu_search *g,const unsigned char *s,
                 value&=0x7fff;
                 memcpy(g->expanded+2*(base+k),&value,2);
             }
+#endif
             unsigned short last=(unsigned short)tail;
             memcpy(g->expanded+2*(base+15),&last,2);
         }
@@ -1062,6 +1083,7 @@ struct decode_lanes {
     void (*decode)(void *,unsigned);
     void *batch;
     LONG next;
+    PTP_WORK work;
 };
 static VOID CALLBACK decode_task(PTP_CALLBACK_INSTANCE ci,PVOID arg,PTP_WORK work)
 {
@@ -1076,17 +1098,33 @@ void wgpu_decode_four(void (*decode)(void *,unsigned),void *batch)
 }
 void wgpu_decode_n(void (*decode)(void *,unsigned),void *batch,unsigned count)
 {
-    if(count==1){decode(batch,0);return;}
-    struct decode_lanes lanes={decode,batch,0};
-    PTP_WORK work=CreateThreadpoolWork(decode_task,&lanes,NULL);
-    if(!work){
-        for(unsigned i=0;i<count;i++) decode(batch,i);
-        return;
-    }
-    for(unsigned i=1;i<count;i++) SubmitThreadpoolWork(work);
-    decode(batch,0);
-    WaitForThreadpoolWorkCallbacks(work,FALSE);
-    CloseThreadpoolWork(work);
+    struct decode_lanes *t=wgpu_team_create();
+    wgpu_team_start(t,decode,batch,count,0);
+    wgpu_team_free(t);
+}
+/* Reuse one threadpool work object throughout a resource. The caller joins
+ * every submission before changing the batch or reporting callback errors. */
+struct decode_lanes *wgpu_team_create(void)
+{
+    struct decode_lanes *t=calloc(1,sizeof(*t));
+    if(t && !(t->work=CreateThreadpoolWork(decode_task,t,NULL))){free(t);return NULL;}
+    return t;
+}
+void wgpu_team_start(struct decode_lanes *t,void (*decode)(void *,unsigned),
+                     void *batch,unsigned count,int background)
+{
+    if(!t){for(unsigned i=0;i<count;i++)decode(batch,i);return;}
+    t->decode=decode;t->batch=batch;t->next=background?-1:0;
+    for(unsigned i=background?0:1;i<count;i++)SubmitThreadpoolWork(t->work);
+    if(!background)decode(batch,0);
+}
+void wgpu_team_wait(struct decode_lanes *t)
+{
+    if(t)WaitForThreadpoolWorkCallbacks(t->work,FALSE);
+}
+void wgpu_team_free(struct decode_lanes *t)
+{
+    if(t){wgpu_team_wait(t);CloseThreadpoolWork(t->work);free(t);}
 }
 struct read_window {
     OVERLAPPED op;
@@ -1157,7 +1195,7 @@ static void recycle_read(struct read_window *w,unsigned long long pos)
 
 int wgpu_ahead(int fd,void *dst,unsigned bytes,unsigned long long pos)
 {
-    if(!io6.ahead || !bytes || bytes>WINDOW_BYTES || pos>~0ULL-bytes) return 0;
+    if(!io6.ahead || !bytes || pos>~0ULL-bytes) return 0;
     if(!io6.windows){
         HANDLE h=(HANDLE)_get_osfhandle(fd);
         if(h==INVALID_HANDLE_VALUE || GetFileType(h)!=FILE_TYPE_DISK) return 0;

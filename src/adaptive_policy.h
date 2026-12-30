@@ -2,20 +2,20 @@
 #pragma once
 #include <string.h>
 enum sensor { CPU_LOAD, GPU_LOAD, RAM_LOAD, VRAM_LOAD, SENSOR_COUNT };
-enum axis { WORKERS, DISPATCH, DECODER, MEMORY, AXES };
+enum axis { WORKERS, DISPATCH, DECODER, MEMORY, RESULTS, AXES };
 struct limits {
     int lo, hi, lanes, pool, batch, decode, work;
     int high[4], samples[4], emergency, recovery, cooldown, tune, interval, gain;
     int reserve_ram, reserve_vram, warm, max_step, aggression, steady, mem_cool;
-    int baseline, warm_batch, warm_cost;
+    int baseline, warm_batch, warm_cost, depth, explore, rejected;
 };
 struct sample {
     double value[4]; /* Negative means unavailable. */
     double available, free_video, page_out, commit, rate;
     int allocation_failed;
-    double feed_idle, parser_idle, output_wait, transfer, decoding;
+    double feed_idle, parser_idle, output_wait, transfer, decoding, buffer_wait, external;
 };
-struct knobs { int workers, lanes, batch, pool, decode; };
+struct knobs { int workers, lanes, batch, pool, decode, depth; };
 struct axis_state {
     int cool, good, due, trial, prior, count, recovering, lane_trial;
     double reference, load, transfer, observed[5];
@@ -29,7 +29,8 @@ struct controller {
     int streak[4], urgent[4], seconds, valid, decode_hot, video_cool;
     double cost, rate, load, recent[5];
     int history, cursor, settle, last_workers;
-    double last_load;
+    double last_load, gain_pct;
+    int safe, contention;
 };
 static int lesser(int a,int b){return a<b?a:b;}
 static int greater(int a,int b){return a>b?a:b;}
@@ -51,6 +52,11 @@ static void begin_control(struct controller *c,struct limits l)
     c->now.lanes=l.lanes;
     c->now.batch=greater(l.work,lesser(l.batch,warm && l.warm_batch>0?l.warm_batch:64));
     c->now.pool=l.pool;
+    c->now.depth=1;
+    if(l.rejected>c->now.workers){
+        c->axis[WORKERS].rejected=l.rejected;
+        c->axis[WORKERS].retry_after=60;
+    }
     c->now.decode=l.decode;
     c->last_workers=c->now.workers;
     for(int i=0;i<AXES;i++) c->axis[i].due=2;
@@ -114,7 +120,7 @@ static const char *control_step(struct controller *c,const struct sample *s)
     struct axis_state *a=c->axis;
     int over[4], hot[4], emergency[4], changed=0;
     struct knobs before=*p;
-    int *target[]={&p->workers,&p->batch,&p->decode,&p->pool};
+    int *target[]={&p->workers,&p->batch,&p->decode,&p->pool,&p->depth};
     double cpu=s->value[CPU_LOAD],gpu=s->value[GPU_LOAD];
     c->seconds++;
     if(c->video_cool) c->video_cool--;
@@ -140,7 +146,7 @@ static const char *control_step(struct controller *c,const struct sample *s)
     int hard=emergency[RAM_LOAD] || s->allocation_failed;
     int clear_ram=s->value[RAM_LOAD]>=0 && !over[RAM_LOAD] &&
                   s->value[RAM_LOAD]<l->high[RAM_LOAD]-10;
-    int clear_video=!over[VRAM_LOAD] && s->value[VRAM_LOAD]<l->high[VRAM_LOAD]-10;
+    int clear_video=s->value[VRAM_LOAD]>=0 && !over[VRAM_LOAD] && s->value[VRAM_LOAD]<l->high[VRAM_LOAD]-10;
     /* Only learn from intervals with actual completed work. */
     if(s->rate>=1 && cpu>=0 && s->feed_idle<90){
         c->rate=c->valid?(c->rate+s->rate)*0.5:s->rate;
@@ -158,19 +164,30 @@ static const char *control_step(struct controller *c,const struct sample *s)
     }
     c->last_workers=p->workers;
     c->last_load=c->load;
+    c->contention=s->external>=15?c->contention+1:0;
+    c->safe=cpu>=0 && cpu<l->high[0]-1 && s->external>=0 && s->external<10 &&
+        clear_ram && c->valid && !s->allocation_failed ? c->safe+1:0;
     int clear[]={cpu>=0 && cpu<l->high[0]-5,
                  gpu>=0 && gpu<l->high[1]-5 && clear_video && !c->video_cool,
-                 cpu>=0 && cpu<l->high[0]-5,clear_ram};
+                 cpu>=0 && cpu<l->high[0]-5,clear_ram,clear_ram && clear_video && !c->video_cool && gpu>=0 && !over[1]};
     for(int i=0;i<AXES;i++)
         a[i].good=clear[i] && clear_ram && !a[i].cool && c->valid ? a[i].good+1:0;
 
     /* Protection always runs, even while another axis is probing. */
+    if(ram || video){
+        p->depth=greater(1,p->depth-1);
+        backoff(&a[RESULTS],l->mem_cool,"bufferPressure");
+    }
     if(ram){
         p->pool=greater(lesser(2,l->pool),p->pool*(hard?2:3)/4);
         backoff(&a[MEMORY],l->mem_cool,s->allocation_failed?"allocation":"ram");
         changed=1;
     }
     if(hot[CPU_LOAD] || hard){
+        if(a[WORKERS].trial && !hard && c->contention<2){
+            a[WORKERS].rejected=p->workers;
+            a[WORKERS].retry_after=c->seconds+60;
+        }
         p->workers=greater(l->lo,p->workers-(hard?greater(2,(p->workers+3)/4):2));
         backoff(&a[WORKERS],l->cooldown,hard?"memory":"cpu");
         changed=1;
@@ -198,8 +215,17 @@ static const char *control_step(struct controller *c,const struct sample *s)
         struct axis_state *b=&a[i];
         if(!b->trial) continue;
         /* A competing protection event invalidates the comparison. */
+        if(i==WORKERS && !changed && (c->contention>=3 || !c->valid)){
+            p->workers=b->prior;
+            backoff(b,l->cooldown,"externalPause");
+            changed=1;
+            continue;
+        }
+        if(i==WORKERS && !changed && over[0]){busy=1;continue;}
         if(changed || !c->valid || over[RAM_LOAD] ||
            (i==WORKERS && over[0]) || (i==DISPATCH && (gpu<0 || over[1] || over[3]))){
+            if(i==DISPATCH && b->lane_trial)p->lanes=b->prior;
+            else *target[i]=b->prior;
             b->trial=0;
             b->reason="interrupted";
             continue;
@@ -208,6 +234,7 @@ static const char *control_step(struct controller *c,const struct sample *s)
         b->observed[b->count++]=s->rate;
         if(b->count<5){busy=1;continue;}
         double rate=median_rate(b->observed,5);
+        c->gain_pct=b->reference>0?100*(rate/b->reference-1):0;
         int transfer_cost=i==DISPATCH && b->transfer>0 &&
             s->transfer*b->reference>1.25*b->transfer*rate;
         int margin=greater(1,l->gain)+(transfer_cost?2:0);
@@ -251,12 +278,18 @@ static const char *control_step(struct controller *c,const struct sample *s)
            (b->good-l->recovery)%5!=0)) continue;
         if(busy || changed || (c->seconds>l->tune && c->history<5)) continue;
         b->due=c->seconds+(b->recovering?5:period(c));
-        if(b->good<(b->recovering?l->recovery:2) || c->valid<2) continue;
+        int explore=i==WORKERS && l->explore && !b->recovering && c->seconds>l->tune &&
+            c->safe>=5 && p->workers<l->hi && !over[0] && !over[2];
+        if((!explore && b->good<(b->recovering?l->recovery:2)) || c->valid<2) continue;
         if(i==WORKERS){
+            if(c->contention>=3){b->reason="externalPause";continue;}
             int step=predict(c,cpu>c->load?cpu:c->load);
+            if(explore && (!step || b->good<2))step=1;
+            if(c->seconds<b->retry_after && p->workers+step>=b->rejected)
+                step=greater(0,b->rejected-1-p->workers);
             if(!step || s->parser_idle>60 || s->output_wait>95) continue;
             if(c->seconds<b->retry_after && p->workers+step>=b->rejected) continue;
-            probe(b,&p->workers,p->workers+step,c,s,"ramp");
+            probe(b,&p->workers,p->workers+step,c,s,explore && step==1?"explore":"ramp");
         }else if(i==DISPATCH){
             if(s->feed_idle>35 || s->output_wait>90){
                 b->reason="starved";continue;
@@ -273,6 +306,10 @@ static const char *control_step(struct controller *c,const struct sample *s)
                 b->lane_trial=0;
                 probe(b,&p->batch,n,c,s,"batch");
             }
+        }else if(i==RESULTS){
+            if(c->seconds<=l->tune || p->depth>=l->depth || s->buffer_wait<15 || s->feed_idle>40 ||
+               (c->seconds<b->retry_after && p->depth+1>=b->rejected))continue;
+            probe(b,&p->depth,p->depth+1,c,s,"bufferUp");
         }else if(i==DECODER){
             if(p->decode>=l->decode || s->decoding<5 || s->feed_idle<5) continue;
             probe(b,&p->decode,p->decode+1,c,s,"decodeUp");
@@ -283,6 +320,7 @@ static const char *control_step(struct controller *c,const struct sample *s)
         busy=b->trial || i>=DECODER;
     }
     if(memcmp(&before,p,sizeof(before))){
+        c->safe=0;
         c->settle=1;
         c->history=c->cursor=0;
     }

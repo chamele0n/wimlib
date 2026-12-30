@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$Instance,[ValidateSet('Overview','Pipeline','Throughput')][string]$View='Overview')
+param([string]$Instance,[ValidateSet('Overview','Pipeline','Throughput','Buffers','Adaptive')][string]$View='Overview')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\WimPerfMon.ps1"
 if([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA'){throw 'Run in Windows PowerShell with -STA.'}
@@ -48,14 +48,18 @@ try{
     $form.Show()
     $monitor=$chart.MonitorObject()
     $keys=switch($View){
+        'Buffers' {'resultDepth','resultFree','resultUsed','bufferWaitMs','inFlight','batchesSec','latencyUs','jobsSec'}
+        'Adaptive' {'workers','externalCpu','controller','gainPct','decoderActive','decoderUse','verifyQueue'}
         'Pipeline' {'active','workers','workerUse','parserBusy','parserIdle','feedIdle','outputWait','waitGpu','held'}
         'Throughput' {'MiBps','decompress','verify','upload','download','read','write'}
         default {'phase','cpu','processCpu','gpu','ram','vram','workers','MiBps','verify'}
     }
     foreach($key in $keys){
-        $path="\$script:WimCategory($Instance)\$($script:WimCounters[$key])"
+        $path=if($script:PipelineCounters.Contains($key)){
+            "\$script:PipelineCategory($Instance)\$($script:PipelineCounters[$key])"
+        }else{"\$script:WimCategory($Instance)\$($script:WimCounters[$key])"}
         $item=$monitor.Counters.Add($path)
-        $scale=if($key -in 'download','read','write'){-2}elseif($key -in 'MiBps','decompress','verify','upload'){-1}else{0}
+        $scale=if($key -in 'download','read','write','latencyUs','jobsSec','bufferWaitMs'){-2}elseif($key -in 'MiBps','decompress','verify','upload'){-1}else{0}
         try{
             $actual=[WimChart74b]::ApplyScale($item,$scale)
             if($actual -ne $scale){Write-Warning "$path returned scale exponent $actual instead of $scale."}

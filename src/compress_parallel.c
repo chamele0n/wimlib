@@ -41,6 +41,7 @@
 #include "adaptive.h"
 struct message_queue {
     bool ordered, output;
+    unsigned depth;
     struct tuning *tuner;
     unsigned limit;
 	struct list_head list;
@@ -65,14 +66,19 @@ struct compressor_thread_data {
 #include "wimlib.h"
 #include "wimlib/lzx_common.h"
 #endif
+#define RESULT_LIMIT 4
+struct result_slot {
+    struct gpu_search *gpu;
+    struct message_queue *incoming;
+    unsigned pending;
+};
 struct lane {
     unsigned rank;
     struct tuning *tuner;
-    int suspended;
+    struct result_slot results[RESULT_LIMIT];
+    unsigned ceiling;
     struct thread thread;
     struct message_queue *incoming, *ready;
-    struct gpu_search *gpu;
-    unsigned pending;
     bool profile;
     unsigned long long idle, held;
 };
@@ -81,7 +87,8 @@ struct message {
     u8 **uncompressed_chunks, **compressed_chunks;
     u32 *uncompressed_chunk_sizes, *compressed_chunk_sizes;
     struct message *batch_next;
-    struct lane *owner;
+    struct result_slot *owner;
+    u64 enqueued;
     unsigned start;
     bool accelerated;
     u64 sequence;
@@ -180,15 +187,22 @@ message_queue_get(struct message_queue *q,unsigned rank,struct lane *lane)
 	mutex_lock(&q->lock);
     while (!q->terminating && (list_empty(&q->list) || (q->limit && rank>=q->limit))) {
 #ifdef _WIN32
-        /* A dispatcher only re-enters here after all borrowers released
-         * its staging area. Release idle buffers outside the queue lock. */
-        if(lane && q->limit && rank>=q->limit && lane->gpu){
-            mutex_unlock(&q->lock);
-            wgpu_destroy(lane->gpu);
-            lane->gpu=NULL;
-            lane->suspended=1;
-            mutex_lock(&q->lock);
-            continue;
+        /* A parked lane may still have readers. Retire slots only after
+         * their last parser releases the reference under this lock. */
+        if(lane){
+            for(unsigned i=0;i<RESULT_LIMIT;i++){
+                struct result_slot *slot=&lane->results[i];
+                if(slot->gpu && !slot->pending &&
+                   ((q->limit && rank>=q->limit) || i>=q->depth)){
+                    struct gpu_search *gpu=slot->gpu;
+                    slot->gpu=NULL;
+                    LIVE_ADD(LV_SLOTS,-1);
+                    mutex_unlock(&q->lock);
+                    wgpu_destroy(gpu);
+                    mutex_lock(&q->lock);
+                }
+            }
+            if(q->terminating || (!list_empty(&q->list) && (!q->limit || rank<q->limit))) continue;
         }
 #else
         (void)lane;
@@ -311,8 +325,65 @@ static unsigned setting(const char *name,unsigned fallback,unsigned limit)
     return n && n<=limit ? (unsigned)n : fallback;
 }
 
-/* Dispatchers share one work queue. Each owns an independent OpenCL
- * queue and staging area until the last parser releases that batch. */
+/* Result slots own both preprocessed input and matches. The dispatcher
+ * alone creates, submits and retires them. Parsers hold one reference per
+ * message until their last chunk is encoded. Depth changes never invalidate
+ * borrowed pointers. A lane can start its next search while parsers work. */
+static struct result_slot *reserve_result(struct lane *lane)
+{
+    struct message_queue *q=lane->incoming;
+    u64 start=0;
+    struct result_slot *slot=NULL;
+    mutex_lock(&q->lock);
+    for(;;){
+        if(q->terminating) break;
+        unsigned depth=min(q->depth,lane->ceiling);
+        /* A saturated queue may not visit the idle retirement path. */
+        unsigned j;
+        for(j=depth;j<RESULT_LIMIT;j++){
+            struct result_slot *extra=&lane->results[j];
+            if(extra->gpu && !extra->pending){
+                struct gpu_search *old=extra->gpu;
+                extra->gpu=NULL;
+                LIVE_ADD(LV_SLOTS,-1);
+                mutex_unlock(&q->lock);
+                wgpu_destroy(old);
+                mutex_lock(&q->lock);
+                break;
+            }
+        }
+        if(j<RESULT_LIMIT)continue;
+        for(unsigned i=0;i<depth;i++){
+            if(!lane->results[i].pending){slot=&lane->results[i];break;}
+        }
+        if(slot) break;
+        if(!start && (lane->profile || lane->tuner))start=wgpu_now();
+        condvar_wait(&q->space_avail_cond,&q->lock);
+    }
+    mutex_unlock(&q->lock);
+    if(start){
+        u64 elapsed=wgpu_now()-start;
+        lane->held+=elapsed;
+        LIVE_ADD(LV_HELD,elapsed);
+        tune_record(lane->tuner,BUFFER_WAIT,elapsed);
+    }
+    if(!slot)return NULL;
+    if(!slot->gpu){
+        /* Never allocate a second slot under memory pressure. On failure
+         * keep the primary path and lower the ceiling for this lane. */
+        if(slot==lane->results || wgpu_result_room())
+            slot->gpu=wgpu_lane();
+        if(slot->gpu) LIVE_ADD(LV_SLOTS,1);
+        else if(slot!=lane->results){
+            lane->ceiling=(unsigned)(slot-lane->results);
+            if(lane->tuner)tune_failed(lane->tuner);
+            return reserve_result(lane);
+        }
+    }
+    slot->incoming=q;
+    return slot;
+}
+
 static void *dispatch_proc(void *arg)
 {
     struct lane *lane=arg;
@@ -324,14 +395,13 @@ static void *dispatch_proc(void *arg)
         struct message *first=message_queue_get(q,lane->rank,lane);
         if(!first) break;
         LIVE_ADD(LV_GPUQ,-1);
-        if(lane->suspended){
-            lane->gpu=wgpu_lane();
-            lane->suspended=0;
-        }
         if(lane->profile) {
             u64 wait=wgpu_now()-t;
             lane->idle+=wait;
         }
+        struct result_slot *slot=reserve_result(lane);
+        if(!slot)break;
+        struct gpu_search *gpu=slot->gpu;
         unsigned count=0, refs=0;
         for(struct message *m=first;m;m=m->batch_next){
             m->start=count;
@@ -341,36 +411,29 @@ static void *dispatch_proc(void *arg)
                 sizes[count++]=m->uncompressed_chunk_sizes[i];
             }
         }
-        u64 prev_transfer=lane->tuner?wgpu_transfer_ns(lane->gpu):0;
-        wgpu_submit(lane->gpu,0,inputs,sizes,count,lzx_preprocess);
+        u64 prev_transfer=lane->tuner?wgpu_transfer_ns(gpu):0;
+        LIVE_ADD(LV_FLIGHT,1);
+        wgpu_submit(gpu,0,inputs,sizes,count,lzx_preprocess);
         u64 wait_start=lane->profile?wgpu_now():0;
-        bool ready=wgpu_ready(lane->gpu);
+        bool ready=wgpu_ready(gpu);
+        LIVE_ADD(LV_FLIGHT,-1);
+        if(ready)LIVE_ADD(LV_BATCHES,1);
         if(lane->profile) LIVE_ADD(LV_WAIT,wgpu_now()-wait_start);
         (void)wait_start;
-        if(lane->tuner) tune_record(lane->tuner,TRANSFER,wgpu_transfer_ns(lane->gpu)-prev_transfer);
+        if(lane->tuner) tune_record(lane->tuner,TRANSFER,wgpu_transfer_ns(gpu)-prev_transfer);
         mutex_lock(&q->lock);
-        lane->pending=refs;
+        slot->pending=refs;
+        LIVE_ADD(LV_OCCUPIED,1);
         mutex_unlock(&q->lock);
         for(struct message *m=first;m;){
             struct message *next=m->batch_next;
-            m->owner=lane;
+            m->owner=slot;
+            m->enqueued=LIVE_ENABLED?wgpu_now():0;
             m->accelerated=ready;
             LIVE_ADD(LV_CPUQ,1);
             message_queue_put(lane->ready,m);
             m=next;
         }
-        t=lane->profile ? wgpu_now() : 0;
-        mutex_lock(&q->lock);
-        while(lane->pending && !q->terminating)
-            condvar_wait(&q->space_avail_cond,&q->lock);
-        bool stop=q->terminating;
-        mutex_unlock(&q->lock);
-        if(lane->profile){
-            u64 elapsed=wgpu_now()-t;
-            lane->held+=elapsed;
-            LIVE_ADD(LV_HELD,elapsed);
-        }
-        if(stop) break;
     }
     return NULL;
 }
@@ -392,6 +455,8 @@ compressor_thread_proc(void *arg)
             t=now;
         }
         LIVE_ADD(LV_CPUQ,-1);
+        LIVE_ADD(LV_JOBS,1);
+        LIVE_ADD(LV_LATENCY,wgpu_now()-msg->enqueued);
         LIVE_ADD(LV_ACTIVE,1);
         compress_chunks(msg, params->compressor);
         LIVE_ADD(LV_ACTIVE,-1);
@@ -404,7 +469,11 @@ compressor_thread_proc(void *arg)
         if(msg->owner){
             struct message_queue *q=msg->owner->incoming;
             mutex_lock(&q->lock);
-            if(--msg->owner->pending==0) condvar_broadcast(&q->space_avail_cond);
+            if(--msg->owner->pending==0){
+                LIVE_ADD(LV_OCCUPIED,-1);
+                condvar_broadcast(&q->space_avail_cond);
+                condvar_broadcast(&q->msg_avail_cond);
+            }
             mutex_unlock(&q->lock);
         }
         message_queue_put(params->compressed_chunks_queue, msg);
@@ -454,7 +523,13 @@ parallel_chunk_compressor_destroy(struct chunk_compressor *_ctx)
             ctx->reordered,ctx->starved,ctx->started_lanes,(unsigned long long)ctx->num_messages,
             (unsigned long long)ctx->msgs[0].num_alloc_chunks,ctx->num_started_threads);
     }
-    for(i=0;i<WGPU_MAX_SLOTS;i++) wgpu_destroy(ctx->lanes[i].gpu);
+    for(i=0;i<WGPU_MAX_SLOTS;i++)
+        for(unsigned j=0;j<RESULT_LIMIT;j++){
+            struct gpu_search *gpu=ctx->lanes[i].results[j].gpu;
+            if(gpu)LIVE_ADD(LV_SLOTS,-1);
+            wgpu_destroy(gpu);
+        }
+    LIVE_SET(LV_OCCUPIED,0);LIVE_SET(LV_DEPTH,0);
     message_queue_destroy(&ctx->gpu_queue);
     message_queue_destroy(&ctx->chunks_to_compress_queue);
 	message_queue_destroy(&ctx->compressed_chunks_queue);
@@ -497,6 +572,7 @@ submit_compression_msg(struct parallel_chunk_compressor *ctx)
         if(ctx->pending_chunks==ctx->batch) flush_batch(ctx);
     } else {
         LIVE_ADD(LV_CPUQ,1);
+        msg->enqueued=LIVE_ENABLED?wgpu_now():0;
         message_queue_put(&ctx->chunks_to_compress_queue, msg);
     }
 	ctx->next_submit_msg = NULL;
@@ -519,6 +595,11 @@ static void apply_control(struct parallel_chunk_compressor *ctx)
     struct tune_state *s=&ctx->target;
     if(tune_snapshot(ctx->tuner,s)){
         set_limit(&ctx->chunks_to_compress_queue,s->workers,ctx->tuner,PARSER_IDLE);
+        mutex_lock(&ctx->gpu_queue.lock);
+        ctx->gpu_queue.depth=s->depth?s->depth:1;
+        condvar_broadcast(&ctx->gpu_queue.space_avail_cond);
+        LIVE_SET(LV_DEPTH,ctx->gpu_queue.depth);
+        mutex_unlock(&ctx->gpu_queue.lock);
         set_limit(&ctx->gpu_queue,s->lanes,ctx->tuner,FEED_IDLE);
         unsigned batch=max(s->batch,ctx->work);
         if(ctx->pending_chunks>=batch) flush_batch(ctx);
@@ -663,7 +744,7 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 	unsigned i;
 	int ret;
 	unsigned desired_num_threads;
-    unsigned gpu_batch = 0;
+    unsigned gpu_batch = 0, depth=1;
 #ifdef _WIN32
     if (out_ctype == WIMLIB_COMPRESSION_TYPE_LZX && out_chunk_size == 32768)
         gpu_batch = wgpu_batch_size();
@@ -699,13 +780,14 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 	}
 	#ifdef _WIN32
     if (gpu_batch) {
+        depth=setting("WIMLIB_GPU_RESULTS",1,RESULT_LIMIT);
         chunks_per_msg=min(gpu_batch,setting("WIMLIB_GPU_WORK",4,256));
         msgs_per_thread=setting("WIMLIB_GPU_QUEUE",8,128);
     }
 #endif
     for (;;) {
         approx_mem_required =
-            (u64)gpu_batch * wgpu_slots() * (32768 * 6 + 260) +
+            (u64)gpu_batch * depth * wgpu_slots() * (32768 * 6 + 260) +
 			(u64)chunks_per_msg *
 			(u64)msgs_per_thread * 2 *
 			(u64)num_threads *
@@ -718,7 +800,8 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 		if (approx_mem_required <= max_memory)
 			break;
 
-		if (chunks_per_msg > 1)
+		if(depth>1) depth--;
+        else if (chunks_per_msg > 1)
 			chunks_per_msg--;
 		else if (msgs_per_thread > 1)
 			msgs_per_thread--;
@@ -751,6 +834,8 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 
 	ctx->num_thread_data = num_threads;
     ctx->batch=gpu_batch;
+    ctx->gpu_queue.depth=depth;
+    if(gpu_batch)LIVE_SET(LV_DEPTH,depth);
     ctx->profile=wgpu_metrics_enabled();
     if(gpu_batch){
 #ifdef _WIN32
@@ -804,7 +889,9 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
             lane->incoming=&ctx->gpu_queue;
             lane->ready=&ctx->chunks_to_compress_queue;
             lane->profile=ctx->profile;
-            lane->gpu=wgpu_lane();
+            lane->ceiling=depth;
+            lane->results[0].gpu=wgpu_lane();
+            if(lane->results[0].gpu)LIVE_ADD(LV_SLOTS,1);
         }
         for(i=0;i<wgpu_slots();i++){
             if(!thread_create(&ctx->lanes[i].thread,dispatch_proc,&ctx->lanes[i])){
@@ -858,11 +945,11 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
     ctx->work=chunks_per_msg;
     LIVE_SET(LV_WORKERS,ctx->num_started_threads);LIVE_SET(LV_TARGET,ctx->num_started_threads);
     LIVE_SET(LV_LANES,ctx->started_lanes);LIVE_SET(LV_BATCH,ctx->batch);
-    if(ctx->started_lanes) live_adapter(ctx->lanes[0].gpu);
+    if(ctx->started_lanes) live_adapter(ctx->lanes[0].results[0].gpu);
 #ifdef _WIN32
     if(ctx->started_lanes)
         ctx->tuner=tune_start(ctx->num_started_threads,ctx->started_lanes,
-            ctx->live,ctx->batch,ctx->lanes[0].gpu);
+            ctx->live,ctx->batch,ctx->lanes[0].results[0].gpu);
     /* No jobs have been submitted yet. The first queue handoff publishes
      * these pointers. Stop the sampler only after joining all workers. */
     for(i=0;i<ctx->started_lanes;i++) ctx->lanes[i].tuner=ctx->tuner;

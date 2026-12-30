@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.4-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.5-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -33,8 +33,11 @@ param(
     [ValidateRange(0,50)][int]$MinGainPercent=3,
     [ValidateRange(0,1024)][int]$ReserveRamGB=0,
     [ValidateRange(0,1024)][int]$ReserveVramGB=0,
-    [ValidateRange(1,8)][int]$DecodeThreads=4,
-    [ValidateRange(1,8)][int]$VerifyThreads=4,
+    [ValidateRange(1,16)][int]$DecodeThreads=4,
+    [switch]$AdaptiveVerify,
+    [switch]$OverlapVerify,
+    [switch]$GpuParse,
+    [ValidateRange(1,16)][int]$VerifyThreads=4,
     [ValidateSet('64','128','256')][int]$TileSize=128,
     [ValidateRange(0,100)][int]$TileThreshold=35,
     [switch]$NoProfileCache,
@@ -43,6 +46,10 @@ param(
     [switch]$FastParser,
     [switch]$ParallelDecode,
     [switch]$ScalarParser,
+    [switch]$Avx2Parser,
+    [switch]$GpuRank,
+    [switch]$ExploreWorkers,
+    [ValidateRange(1,4)][int]$ResultBuffers=1,
     [switch]$ReadAhead,
     [switch]$FullValidation,
     [switch]$AutoTune,
@@ -54,8 +61,8 @@ param(
     [switch]$PruneRuns,
     [switch]$PrefetchParser,
     [switch]$PrioritizeOutput,
-    [ValidateSet(8,16,32,64)][int]$DecodeBatch=16,
-    [ValidateSet(8,16,32,64)][int]$VerifyBatch=16,
+    [ValidateSet(8,16,32,64,128,256)][int]$DecodeBatch=16,
+    [ValidateSet(8,16,32,64,128,256)][int]$VerifyBatch=16,
     [string]$WorkRoot=$env:TEMP,
     [ValidatePattern('^(all|[1-9][0-9]*)$')][string]$Index='all',
     [ValidateRange(1,64)][int]$Threads=12,
@@ -75,13 +82,18 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.4 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.5 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
     $LiveMetrics=$true
     . "$PSScriptRoot\WimPerfMon.ps1"
     Initialize-WimPublisher
+}
+if($GpuParse -and ($Backend -ne 'OpenCL' -or ($Quality -join ',') -ne 'Short' -or ($Layout -join ',') -ne 'Compact')){throw 'Use -GpuParse with OpenCL Short Compact.'}
+if($Avx2Parser -and $ScalarParser){throw 'Choose one parser.'}
+if($GpuRank -and ($Backend -ne 'OpenCL' -or ($Quality -join ',') -ne 'Short' -or ($Layout -join ',') -ne 'Compact')){
+    throw 'Use -GpuRank with OpenCL Short Compact.'
 }
 if($PackOffsets -and ($Backend -ne 'OpenCL' -or ($Quality -join ',') -ne 'Short' -or ($Layout -join ',') -ne 'Compact')){
     throw 'Use -PackOffsets with OpenCL, Short and Compact only.'
@@ -132,14 +144,26 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
     $observe=$LiveMetrics -and $Program -eq $v7
     if($session74){$session74.Begin($phase)}
     if($observe){$envs['WIMLIB_GPU_LIVE']='1'}
-    if($ParallelDecode -and $Program -eq $v7 -and $Label -match '-(export|verify)$'){
+    $checking=$phase -in 1,5
+    if($checking -and $Program -eq $v7){
+        $envs['WIMLIB_GPU_VERIFY_AUTO']="$([int]$AdaptiveVerify.IsPresent)"
+        $envs['WIMLIB_GPU_OVERLAP']="$([int]$OverlapVerify.IsPresent)"
+        $envs['WIMLIB_GPU_READ_AHEAD']="$([int]$OverlapVerify.IsPresent)"
+        foreach($k in 'MAX_CPU','MAX_RAM'){$envs["WIMLIB_GPU_$k"]=[string]$policy.Vars[$k]}
+    }
+    if(($ParallelDecode -or ($checking -and ($OverlapVerify -or $AdaptiveVerify))) -and $Program -eq $v7 -and $Label -match '-(export|verify)$'){
         $envs['WIMLIB_GPU_PARALLEL_DECODE']='1'
         $envs['WIMLIB_GPU_DECODE_BATCH']=if($phase -in 1,5){"$VerifyBatch"}else{"$DecodeBatch"}
         $envs['WIMLIB_GPU_DECODERS']=if($Label -like '*-verify'){"$VerifyThreads"}else{"$DecodeThreads"}
     }
     if($gpu){
         if($mode -ne 'V6'){
-            $script:runCache=Set-WimPolicy $envs $policy "real-$format-$choice-$BatchChunks-$Buffers-$depth-$WorkChunks-$FastParser-$ParallelDecode-$ScalarParser-$FullValidation-$ReadAhead-$Index-$PackOffsets-$PruneRuns-$PrefetchParser-$PrioritizeOutput-$DecodeBatch" $n
+            $script:runCache=Set-WimPolicy $envs $policy "real-$format-$choice-$BatchChunks-$Buffers-$depth-$WorkChunks-$FastParser-$ParallelDecode-$ScalarParser-$FullValidation-$ReadAhead-$Index-$PackOffsets-$PruneRuns-$PrefetchParser-$PrioritizeOutput-$DecodeBatch-$ResultBuffers-$GpuRank-$Avx2Parser-$ExploreWorkers-$GpuParse" $n
+            $envs['WIMLIB_GPU_RESULTS']="$([int]$ResultBuffers)"
+            $envs['WIMLIB_GPU_RANK']="$([int]$GpuRank.IsPresent)"
+            $envs['WIMLIB_GPU_AVX2']="$([int]$Avx2Parser.IsPresent)"
+            $envs['WIMLIB_GPU_EXPLORE']="$([int]$ExploreWorkers.IsPresent)"
+            $envs['WIMLIB_GPU_PARSE']="$([int]$GpuParse.IsPresent)"
             $envs['WIMLIB_GPU_BACKEND']=$Backend
             $envs['WIMLIB_GPU_PACK15']="$([int]$PackOffsets.IsPresent)"
             $envs['WIMLIB_GPU_PRUNE']="$([int]$PruneRuns.IsPresent)"
@@ -192,7 +216,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             if($snapshots.Count){
                 $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
                 if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
-            }else{Write-Warning "No native observations for $Label. Check the V7.4 build."}
+            }else{Write-Warning "No native observations for $Label. Check the V7.5 build."}
             if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
         }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}
@@ -237,7 +261,7 @@ if($VerifyOnly){
         $step="source-$trial-verify"
         $elapsed=Invoke-WimTestStep $step @('verify',$src.FullName)
         $raw=[IO.File]::ReadAllText("$root\$step.err").Replace([string][char]0,'')
-        $verifyRow=[ordered]@{Trial=$trial;Seconds=[math]::Round($elapsed,4);Parallel=[bool]$ParallelDecode;Threads=$VerifyThreads;Batch=$VerifyBatch}
+        $verifyRow=[ordered]@{Trial=$trial;Seconds=[math]::Round($elapsed,4);Parallel=[bool]($ParallelDecode -or $OverlapVerify -or $AdaptiveVerify);Overlap=[bool]$OverlapVerify;Adaptive=[bool]$AdaptiveVerify;Threads=$VerifyThreads;Batch=$VerifyBatch}
         foreach($key in 'read','decode','hash'){
             $ns=0L
             foreach($m in [regex]::Matches($raw,"\b$($key)Ns=(\d+)")){$ns+=[long]$m.Groups[1].Value}
@@ -288,7 +312,7 @@ for($i=1;$i -le $Iterations;$i++){
         $choice,$n,$depth,$format=$configs[$mode]
         $runExe=if($mode -eq 'V6'){$V6Exe}else{$v7}
         $ver=if($mode -eq 'V6'){'v6'}else{'v7'}
-        $estimated=[double]$n*($depth*[math]::Min($WorkChunks,$BatchChunks)*65560+4MB)+$BatchChunks*$Buffers*196868.0
+        $estimated=[double]$n*($depth*[math]::Min($WorkChunks,$BatchChunks)*65560+4MB)+$BatchChunks*$Buffers*$ResultBuffers*196868.0
         if($estimated -gt 1GB){
             $free=[double](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory*1KB
             if($estimated -gt 0.6*$free){throw 'Reduce queue, thread or batch settings to fit host memory.'}
@@ -326,6 +350,7 @@ for($i=1;$i -le $Iterations;$i++){
         $bytes=(Get-Item -LiteralPath $file).Length
         $r=[pscustomobject]@{
             VerifyReadMs=$verifyRead;VerifyDecodeMs=$verifyDecode;VerifyHashMs=$verifyHash
+            ResultBuffers=$ResultBuffers;GpuRank=$GpuRank;Avx2Parser=$Avx2Parser;ExploreWorkers=$ExploreWorkers;GpuParse=$GpuParse;OverlapVerify=$OverlapVerify;AdaptiveVerify=$AdaptiveVerify
             LiveMetrics=[bool]$LiveMetrics;DecodeBatch=$DecodeBatch;VerifyBatch=$VerifyBatch
             PackOffsets=($mode -notin 'CPU','V6' -and $PackOffsets);PruneRuns=($mode -notin 'CPU','V6' -and $PruneRuns)
             PrefetchParser=($mode -notin 'CPU','V6' -and $PrefetchParser);PrioritizeOutput=($mode -notin 'CPU','V6' -and $PrioritizeOutput)

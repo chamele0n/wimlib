@@ -41,20 +41,40 @@ $script:WimCounters=[ordered]@{
     held='GPU lanes waiting for CPU percent'
     MiBps='Completed MiB per second'
 }
+$script:PipelineCategory='wimlib GPU Pipeline'
+$script:PipelineCounters=[ordered]@{
+    resultDepth='Result depth per lane'
+    resultFree='Free result slots'
+    resultUsed='Occupied result slots'
+    bufferWaitMs='Result wait ms per interval'
+    inFlight='Batches in flight'
+    batchesSec='Batches per second'
+    latencyUs='Mean parser queue latency us'
+    jobsSec='Parser jobs per second'
+    decoderActive='Active decoders'
+    decoderUse='Decoder utilization percent'
+    verifyQueue='Verification queue chunks'
+    externalCpu='External CPU percent'
+    controller='Controller state'
+    gainPct='Adaptive gain percent'
+}
 if($Install -and $Uninstall){throw 'Select one operation.'}
 if($Install -or $Uninstall){
-    $description='wimlib GPU live metrics schema 1'
-    $exists=[Diagnostics.PerformanceCounterCategory]::Exists($script:WimCategory)
+    foreach($category in $script:WimCategory,$script:PipelineCategory){
+    $description="$category live metrics schema 1"
+    $fields=if($category -eq $script:WimCategory){$script:WimCounters}else{$script:PipelineCounters}
+    $exists=[Diagnostics.PerformanceCounterCategory]::Exists($category)
     if($exists){
-        $cat=[Diagnostics.PerformanceCounterCategory]::new($script:WimCategory)
+        $cat=[Diagnostics.PerformanceCounterCategory]::new($category)
         if($cat.CategoryHelp -ne $description){throw 'Category ownership mismatch.'}
-        if($Uninstall){[Diagnostics.PerformanceCounterCategory]::Delete($script:WimCategory)}
+        if($Uninstall){[Diagnostics.PerformanceCounterCategory]::Delete($category)}
     }elseif($Install){
         $list=[Diagnostics.CounterCreationDataCollection]::new()
-        foreach($name in $script:WimCounters.Values){
+        foreach($name in $fields.Values){
             [void]$list.Add([Diagnostics.CounterCreationData]::new($name,$name,[Diagnostics.PerformanceCounterType]::NumberOfItems64))
         }
-        [void][Diagnostics.PerformanceCounterCategory]::Create($script:WimCategory,$description,[Diagnostics.PerformanceCounterCategoryType]::MultiInstance,$list)
+        [void][Diagnostics.PerformanceCounterCategory]::Create($category,$description,[Diagnostics.PerformanceCounterCategoryType]::MultiInstance,$list)
+    }
     }
     return
 }
@@ -63,7 +83,10 @@ function Initialize-WimPublisher {
     if(![Diagnostics.PerformanceCounterCategory]::Exists($script:WimCategory)){
         throw 'Run .\WimPerfMon.ps1 -Install once from elevated Windows PowerShell or omit -PublishCounters.'
     }
-    if('WimSession74' -as [type]){return}
+    if(![Diagnostics.PerformanceCounterCategory]::Exists($script:PipelineCategory)){
+        throw 'Run .\WimPerfMon.ps1 -Install once elevated to add wimlib GPU Pipeline.'
+    }
+    if('WimSession75' -as [type]){return}
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
@@ -71,19 +94,21 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
-public sealed class WimSession74 : IDisposable {
+public sealed class WimSession75 : IDisposable {
     readonly PerformanceCounter[] counters;
     readonly string[] keys;
+    readonly int boundary;
     readonly object gate=new object();
     bool closed;
     public volatile int Samples;
     public volatile string Error;
-    public WimSession74(string category,string instance,string[] fields,string[] names) {
+    public WimSession75(string category,string pipeline,int split,string instance,string[] fields,string[] names) {
+        boundary=split;
         keys=fields;
         counters=new PerformanceCounter[keys.Length];
         try {
             for(int i=0;i<keys.Length;i++){
-                counters[i]=new PerformanceCounter(category,names[i],instance,false);
+                counters[i]=new PerformanceCounter(i<boundary?category:pipeline,names[i],instance,false);
                 counters[i].RawValue=0;
             }
         } catch { Dispose(); throw; }
@@ -130,6 +155,9 @@ public sealed class WimSession74 : IDisposable {
             if(counters.Length>0 && counters[0]!=null){
                 try{counters[0].RemoveInstance();}catch(Exception e){Error=e.Message;}
             }
+            if(counters[boundary]!=null){
+                try{counters[boundary].RemoveInstance();}catch(Exception e){Error=e.Message;}
+            }
             foreach(var c in counters)if(c!=null)c.Dispose();
         }
     }
@@ -138,7 +166,8 @@ public sealed class WimSession74 : IDisposable {
 }
 function New-WimPublisher([string]$Instance){
     Initialize-WimPublisher
-    $session=[WimSession74]::new($script:WimCategory,$Instance,[string[]]@($script:WimCounters.Keys),[string[]]@($script:WimCounters.Values))
+    $all=$script:WimCounters+$script:PipelineCounters
+    $session=[WimSession75]::new($script:WimCategory,$script:PipelineCategory,$script:WimCounters.Count,$Instance,[string[]]@($all.Keys),[string[]]@($all.Values))
     try{
         $path="\$script:WimCategory($Instance)\Worker target"
         Write-Host "PerfMon $path"

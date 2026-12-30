@@ -82,6 +82,25 @@ int main(void)
         CHECK(c.now.lanes>=1 && c.now.lanes<=3 && c.now.pool>=2 && c.now.pool<=160);
         CHECK(c.now.batch>=4 && c.now.batch<=128);
     }
+    l.lo=18;l.hi=20;l.warm=0;l.baseline=0;l.batch=64;l.explore=1;l.depth=3;
+    s=(struct sample){{82,20,40,20},9000,5000,0,25,100};
+    begin_control(&c,l);
+    for(int i=0;i<35 && c.now.workers==18;i++)control_step(&c,&s);
+    CHECK(c.now.workers==19 && c.axis[WORKERS].trial);
+    s.rate=60;
+    for(int i=0;i<18 && c.axis[WORKERS].trial;i++)control_step(&c,&s);
+    CHECK(c.now.workers==18 && c.axis[WORKERS].rejected==19);
+    s.external=20;
+    begin_control(&c,l);
+    for(int i=0;i<35;i++)control_step(&c,&s);
+    CHECK(c.now.workers==18);
+    l.hi=18;s.external=0;s.buffer_wait=50;s.value[0]=60;
+    begin_control(&c,l);
+    for(int i=0;i<35 && c.now.depth==1;i++)control_step(&c,&s);
+    CHECK(c.now.depth==2);
+    s.value[2]=78;
+    for(int i=0;i<3;i++)control_step(&c,&s);
+    CHECK(c.now.depth==1);
     puts("Predictive scaling, clocks, pressure, recovery and rollback tests passed.");
     return 0;
 }

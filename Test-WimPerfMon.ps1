@@ -21,13 +21,15 @@ try{
     $counter=[Diagnostics.PerformanceCounter]::new($script:WimCategory,'Worker target',$name,$true)
     for($i=1;$i -le $Seconds;$i++){
         $workers=4+($i%17)
-        $writer.WriteLine("[live] ms=$i cpu=70 gpu=15 ram=40 vram=6 workers=$workers allocated=20 active=4 chunks=$i MiBps=300 compress=300")
+        $writer.WriteLine("[live] ms=$i cpu=70 gpu=15 ram=40 vram=6 workers=$workers allocated=20 active=4 chunks=$i MiBps=300 compress=300 resultDepth=2 resultUsed=3 jobsSec=512")
         Start-Sleep -Seconds 1
         if($session.Error){throw $session.Error}
         if($counter.RawValue -ne $workers){throw "Expected $workers, read $($counter.RawValue)"}
         if($i -eq 1 -or $i%10 -eq 0){
             $s=(Get-Counter "\$script:WimCategory($name)\Worker target").CounterSamples[0]
             if($s.Status -notin 0,1 -or $s.CookedValue -ne $workers){throw 'PDH mismatch'}
+            $d=(Get-Counter "\$script:PipelineCategory($name)\Result depth per lane").CounterSamples[0]
+            if($d.Status -notin 0,1 -or $d.CookedValue -ne 2){throw 'Pipeline counter mismatch'}
             Write-Host "Sample $i / $Seconds  .NET and PDH matched $workers"
         }
     }

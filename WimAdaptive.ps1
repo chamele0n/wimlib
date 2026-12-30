@@ -46,7 +46,7 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
         try {
             $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
                 Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
-            $key="V7.4|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
+            $key="V7.5|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
         } catch {Write-Verbose "Profile cache disabled. $($_.Exception.Message)"}
     }
     [pscustomobject]@{Enabled=$enabled;Profile=$mode;Ceiling=$threads;Vars=$vars;CacheKey=$key;Quality=$q;Layout=$fmt}
@@ -67,6 +67,9 @@ function Set-WimPolicy($EnvMap,$Policy,[string]$Variant,[int]$Ceiling){
             $old=Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -ErrorAction Stop
             if((Get-Item -LiteralPath $file).LastWriteTimeUtc -gt [datetime]::UtcNow.AddDays(-30) -and $old.Key -eq $identity -and $old.Workers -ge $Policy.Vars.MIN_THREADS -and $old.Workers -le $Ceiling){
                 $EnvMap['WIMLIB_GPU_WARM']=[string][int]$old.Workers
+                if($old.PSObject.Properties['Rejected'] -and $old.Rejected -gt $old.Workers -and $old.Rejected -le $Ceiling){
+                    $EnvMap['WIMLIB_GPU_REJECTED']=[string][int]$old.Rejected
+                }
                 if($old.Cost -ge 25 -and $old.Cost -le 10000){$EnvMap['WIMLIB_GPU_WARM_COST']=[string][int]$old.Cost}
                 if($old.Batch -gt 0){$EnvMap['WIMLIB_GPU_WARM_BATCH']=[string][int]$old.Batch}
             }
@@ -79,7 +82,7 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
     $sequence=0
     $rows=@(foreach($line in ($Text -split '\r?\n')){
         if(!$line.StartsWith('[adaptive] tick=')){continue}
-        $r=[ordered]@{Run=$Label;workerCost=0;Pipeline=0;Main=$false;trial=0;settling=0;priorBatch=0;gpuSource='unknown';batch=0;previous=0}
+        $r=[ordered]@{Run=$Label;externalCpu=0;rejected=0;workerCost=0;Pipeline=0;Main=$false;trial=0;settling=0;priorBatch=0;gpuSource='unknown';batch=0;previous=0}
         foreach($m in [regex]::Matches($line,'(\w+)=([^\s]+)')){$r[$m.Groups[1].Value]=$m.Groups[2].Value}
         if($r.tick -eq '1'){$sequence++}
         if(!$r.Pipeline){$r.Pipeline=$sequence}
@@ -109,7 +112,7 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
     if(!$p.GpuSamples){Write-Warning 'No valid GPU reading. Inspect [adaptive] counter and nvml lines in the export log.'}
     if(!$Cache -or !$Verified){return}
     $valid=@($main | Where-Object {
-        [double]$_.MiBps -gt 0 -and $_.action -in 'stable','hold','accepted' -and
+        [double]$_.externalCpu -lt 10 -and [double]$_.MiBps -gt 0 -and $_.action -in 'stable','hold','accepted' -and
         $_.previous -eq $_.workers -and [int]$_.settling -eq 0 -and [int]$_.trial -eq 0 -and
         ([int]$_.priorBatch -eq 0 -or $_.priorBatch -eq $_.batch)
     })
@@ -147,7 +150,7 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
             $best=$history[$incumbent]
         }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Cache.File))
-        [pscustomobject]@{Key=$Cache.Key;Workers=$best.Workers;Batch=$best.Batch;MiBps=$best.Rate;Cost=$best.Cost;Pairs=$pairs} |
+        [pscustomobject]@{Key=$Cache.Key;Rejected=[int]$main[-1].rejected;Workers=$best.Workers;Batch=$best.Batch;MiBps=$best.Rate;Cost=$best.Cost;Pairs=$pairs} |
             ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $Cache.File
     }catch{Write-Warning "Tuning cache skipped. $($_.Exception.Message)"}
 }

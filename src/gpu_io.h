@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #pragma once
 #ifdef _WIN32
+struct decode_lanes;
+struct decode_lanes *wgpu_team_create(void);
+void wgpu_team_start(struct decode_lanes *,void (*)(void *,unsigned),void *,unsigned,int);
+void wgpu_team_wait(struct decode_lanes *);
+void wgpu_team_free(struct decode_lanes *);
 void wgpu_decode_n(void (*decode)(void *,unsigned),void *batch,unsigned count);
 void wgpu_decode_four(void (*decode)(void *,unsigned),void *batch);
 void wgpu_io_begin(void);

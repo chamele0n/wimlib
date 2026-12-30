@@ -43,6 +43,10 @@ param(
     [switch]$FastParser,
     [switch]$PassThru,
     [switch]$ScalarParser,
+    [switch]$Avx2Parser,
+    [switch]$GpuRank,
+    [switch]$ExploreWorkers,
+    [ValidateRange(1,4)][int]$ResultBuffers=1,
     [ValidateRange(1,256)][int]$WorkChunks=4,
     [ValidateRange(1,128)][int]$QueueDepth=8,
     [switch]$InMemory,
@@ -77,14 +81,18 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.4 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.5 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
+if($Avx2Parser -and $ScalarParser){throw 'Choose one parser.'}
+if($GpuRank -and ($Sparse -or $Backend -ne 'OpenCL' -or ($Quality -join ',') -ne 'Short' -or ($Layout -join ',') -ne 'Compact')){
+    throw 'Use -GpuRank with OpenCL Short Compact.'
+}
 if($PackOffsets -and ($Backend -ne 'OpenCL' -or $Quality -ne 'Short' -or $Layout -ne 'Compact' -or $Sparse)){
     throw 'Use -PackOffsets with OpenCL, Short and Compact only.'
 }
 if (!$Exe) {
-    $found=@(Get-ChildItem "$PSScriptRoot\wimlib-1.14.5-gpu-v7.4-windows-x86_64-bin\wimlib-imagex.exe" -File)
+    $found=@(Get-ChildItem "$PSScriptRoot\wimlib-1.14.5-gpu-v7.5-windows-x86_64-bin\wimlib-imagex.exe" -File)
     if ($found.Count -ne 1) { throw 'Build first or pass -Exe with the path to your experimental wimlib-imagex.exe.' }
     $Exe=$found[0].FullName
 }
@@ -144,9 +152,9 @@ if ($drive.AvailableFreeSpace -lt $needed) {throw ('Allow {0:N1} GiB free on {1}
 function Confirm-MemoryBudget {
     $workers=($Threads | Measure-Object -Maximum).Maximum
     $work=[math]::Min($WorkChunks,$BatchChunks)
-    $hostBytes=[double]$workers*([math]::Max(32,($work*$QueueDepth))*65560+4MB)+$BatchChunks*$Buffers*196868.0
+    $hostBytes=[double]$workers*([math]::Max(32,($work*$QueueDepth))*65560+4MB)+$BatchChunks*$Buffers*$ResultBuffers*196868.0
     if($InMemory){$hostBytes+=2.01*$inputBytes}
-    $deviceBytes=[double]$BatchChunks*$Buffers*262404
+    $deviceBytes=[double]$BatchChunks*$Buffers*$ResultBuffers*262404
     if($V3Exe -or $V4Exe){
         $hostBytes=[math]::Max($hostBytes,[double]$workers*$BatchChunks*$Buffers*(9*32768+4))
         $deviceBytes=[double]$workers*$BatchChunks*$Buffers*(7*32768+4)
@@ -228,7 +236,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options) {
     $p.StartInfo.RedirectStandardError=$true
     $p.StartInfo.Arguments=$Options -join ' '
     if($kind -eq 'GPU-v7' -and $Options[0] -in 'gpu-memory','capture'){
-        $script:runCache=Set-WimPolicy $p.StartInfo.EnvironmentVariables $policy "sample-$Layout-$Quality-$BatchChunks-$Buffers-$QueueDepth-$WorkChunks-$InMemory-$PackOffsets-$PrefetchParser-$PrioritizeOutput-$PruneRuns" $count
+        $script:runCache=Set-WimPolicy $p.StartInfo.EnvironmentVariables $policy "sample-$Layout-$Quality-$BatchChunks-$Buffers-$QueueDepth-$WorkChunks-$InMemory-$PackOffsets-$PrefetchParser-$PrioritizeOutput-$PruneRuns-$ResultBuffers-$GpuRank-$Avx2Parser-$ExploreWorkers-$GpuParse" $count
     }
     try {
         if (!$p.Start()) {throw "Failed to start $Exe"}
@@ -339,7 +347,7 @@ if($Sparse -and $Quality -eq 'Paired'){Write-Warning 'Sparse uses Short mode.';$
 $Layout=@{Compact='Compact';Dense='Dense';Tile='Tile';Adaptive='Adaptive'}[$Layout]
 if($Layout -in 'Tile','Adaptive' -and ($Quality -ne 'Short' -or $Sparse)){throw 'Tile requires Short and is incompatible with Sparse.'}
 if($Sparse){$Layout='Dense'}
-$v7env=@{WIMLIB_GPU_PACK15="$([int]$PackOffsets.IsPresent)";WIMLIB_GPU_PREFETCH="$([int]$PrefetchParser.IsPresent)";WIMLIB_GPU_ORDERED="$([int]$PrioritizeOutput.IsPresent)";WIMLIB_GPU_LAYOUT=$Layout;WIMLIB_GPU_BACKEND=$Backend;WIMLIB_GPU_FAST="$([int]$FastParser.IsPresent)";WIMLIB_GPU_PARALLEL_DECODE='0';WIMLIB_GPU_QUALITY=$Quality;WIMLIB_GPU_SCALAR="$([int]$ScalarParser.IsPresent)";WIMLIB_GPU_READ_AHEAD='0';WIMLIB_GPU_WORK="$WorkChunks";WIMLIB_GPU_QUEUE="$QueueDepth";WIMLIB_GPU_PRUNE="$([int]$PruneRuns.IsPresent)";WIMLIB_GPU_PARSE="$([int]$GpuParse.IsPresent)"}
+$v7env=@{WIMLIB_GPU_RESULTS="$([int]$ResultBuffers)";WIMLIB_GPU_RANK="$([int]$GpuRank.IsPresent)";WIMLIB_GPU_AVX2="$([int]$Avx2Parser.IsPresent)";WIMLIB_GPU_EXPLORE="$([int]$ExploreWorkers.IsPresent)";WIMLIB_GPU_PACK15="$([int]$PackOffsets.IsPresent)";WIMLIB_GPU_PREFETCH="$([int]$PrefetchParser.IsPresent)";WIMLIB_GPU_ORDERED="$([int]$PrioritizeOutput.IsPresent)";WIMLIB_GPU_LAYOUT=$Layout;WIMLIB_GPU_BACKEND=$Backend;WIMLIB_GPU_FAST="$([int]$FastParser.IsPresent)";WIMLIB_GPU_PARALLEL_DECODE='0';WIMLIB_GPU_QUALITY=$Quality;WIMLIB_GPU_SCALAR="$([int]$ScalarParser.IsPresent)";WIMLIB_GPU_READ_AHEAD='0';WIMLIB_GPU_WORK="$WorkChunks";WIMLIB_GPU_QUEUE="$QueueDepth";WIMLIB_GPU_PRUNE="$([int]$PruneRuns.IsPresent)";WIMLIB_GPU_PARSE="$([int]$GpuParse.IsPresent)"}
 $saved=@{}
 foreach($k in $v7env.Keys){$saved[$k]=[Environment]::GetEnvironmentVariable($k)}
 $oldSparse=$env:WIMLIB_GPU_SPARSE
@@ -446,6 +454,7 @@ try {
         }
         $row=[pscustomobject]@{
             Adaptive=($kind -eq 'GPU-v7' -and $policy.Enabled);ProfileName=$policy.Profile;TileSize=$TileSize
+            ResultBuffers=$ResultBuffers;GpuRank=$GpuRank;Avx2Parser=$Avx2Parser;ExploreWorkers=$ExploreWorkers
             PackOffsets=($kind -eq 'GPU-v7' -and $PackOffsets);PrefetchParser=($kind -eq 'GPU-v7' -and $PrefetchParser)
             PrioritizeOutput=($kind -eq 'GPU-v7' -and $PrioritizeOutput)
             Backend=$actualBackend;Layout=$(if($kind -eq 'GPU-v7'){$Layout});FastParser=$FastParser.IsPresent

@@ -6,6 +6,30 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## V7.5 — Experimental Windows preview
+
+- Give each dispatcher one to four independent result slots. Keep the
+  preprocessed data and matches alive until the last CPU borrower finishes.
+  Allocate extra slots on demand, bound memory and retire unused slots under
+  pressure. Keep one slot per lane as the comparison default.
+- Add runtime-gated AVX2 LZX edge pricing with SSE2 and scalar tails.
+  Vectorize packed offset unpacking on x64 and skip unnecessary extensions.
+  Add opt-in OpenCL distance ranking and expose partial parsing in real-WIM
+  tests. These heuristics may change compression ratio.
+- Reuse decoder work within each eligible resource. Support up to 16 decoders
+  and batches of 128 or 256 chunks. Optionally overlap read-ahead, decoding
+  and ordered verification. Add a separate adaptive verification controller.
+- Probe one more parser near the CPU threshold after sustained headroom.
+  Detect external CPU load, defer rejected counts and track buffer depth
+  separately. Version the verified tuning cache.
+- Keep the original PerfMon category and add 14 counters under wimlib GPU
+  Pipeline. Extend the synthetic probe and add Buffers and Adaptive views.
+- Local checks covered controller decisions, simulated dispatch and fallback,
+  decoder team reuse, ordered delivery and simulated failures, AVX2 arithmetic, small Intel OpenCL comparisons and
+  Windows PowerShell 5.1 mock phase routing. The complete CLANG64 build,
+  real-WIM integrity and timing, RTX tests and live PerfMon registration
+  remain to be validated on the benchmark machine.
+
 ## V7.4 — Experimental Windows preview
 
 - Fix Show-WimPerfMon.ps1 scaling on Windows PowerShell 5.1 using the

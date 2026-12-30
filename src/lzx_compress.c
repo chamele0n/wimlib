@@ -374,7 +374,7 @@ struct lzx_compressor {
     unsigned gpu_id;
     int assisted, prefetch_matches;
     struct wgpu_metrics metrics;
-    int vector_parse;
+    int vector_parse, avx2;
     int fast_enabled, fast_parse;
     unsigned long long gpu_eligible;
 
@@ -1551,6 +1551,38 @@ lzx_record_item_list(struct lzx_compressor *c, u32 block_size, bool is_16_bit)
  * matches".
  */
 #if defined(__SSE2__) && defined(_WIN32)
+#if defined(__SSE2__) && defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define HAVE_WIM_AVX2 1
+/* Bulk update, returning the number of edges consumed. Keep cost and tag
+ * together and preserve the two distinct tie rules of the scalar parser. */
+__attribute__((target("avx2")))
+static unsigned edges8(struct lzx_optimum_node *dst,const u16 *p,u32 base,
+                       u32 item,unsigned count,int ties)
+{
+    const __m256i sign=_mm256_set1_epi32((int)0x80000000u);
+    unsigned i=0;
+    for(;i+8<=count;i+=8){
+        __m256i *d=(__m256i *)(dst+i);
+        __m256i a=_mm256_loadu_si256(d),b=_mm256_loadu_si256(d+1);
+        __m256i lo=_mm256_permute2x128_si256(a,b,0x20);
+        __m256i hi=_mm256_permute2x128_si256(a,b,0x31);
+        __m256i old=_mm256_castps_si256(_mm256_shuffle_ps(
+            _mm256_castsi256_ps(lo),_mm256_castsi256_ps(hi),0x88));
+        __m256i cost=_mm256_add_epi32(_mm256_set1_epi32(base),
+            _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p+i))));
+        __m256i mask=_mm256_cmpgt_epi32(_mm256_xor_si256(old,sign),_mm256_xor_si256(cost,sign));
+        if(ties)mask=_mm256_or_si256(mask,_mm256_cmpeq_epi32(old,cost));
+        if(_mm256_testz_si256(mask,mask))continue;
+        __m256i tag=_mm256_add_epi32(_mm256_set1_epi32(item+i),_mm256_setr_epi32(0,1,2,3,4,5,6,7));
+        lo=_mm256_blendv_epi8(lo,_mm256_unpacklo_epi32(cost,tag),_mm256_unpacklo_epi32(mask,mask));
+        hi=_mm256_blendv_epi8(hi,_mm256_unpackhi_epi32(cost,tag),_mm256_unpackhi_epi32(mask,mask));
+        _mm256_storeu_si256(d,_mm256_permute2x128_si256(lo,hi,0x20));
+        _mm256_storeu_si256(d+1,_mm256_permute2x128_si256(lo,hi,0x31));
+    }
+    return i;
+}
+#endif
 /* Four independent edges. Flip the sign bit for unsigned ordering, including
  * infinity and the initial wrapped cost. Select cost and item together. */
 static forceinline void
@@ -1679,6 +1711,11 @@ lzx_find_min_cost_path(struct lzx_compressor * const restrict c,
 #if defined(__SSE2__) && defined(_WIN32)
             if(c->vector_parse && max_len>=8 && load_u16_unaligned(in_next+2)==load_u16_unaligned(matchptr+2)){
                 unsigned rep= lz_extend(in_next,matchptr,4,max_len);
+#ifdef HAVE_WIM_AVX2
+                if(c->avx2 && next_len+7<=rep)
+                    next_len+=edges8(cur_node+next_len,&c->costs.match_cost[0][next_len-2],
+                                     cur_node->cost,next_len,rep-next_len+1,1);
+#endif
                 for(;next_len+3<=rep;next_len+=4)
                     v6_edges(cur_node+next_len,&c->costs.match_cost[0][next_len-2],cur_node->cost,next_len,1);
                 if(next_len>max_len){cache_ptr=end_matches;goto done_matches;}
@@ -1773,6 +1810,11 @@ lzx_find_min_cost_path(struct lzx_compressor * const restrict c,
 			#endif
 #if defined(__SSE2__) && defined(_WIN32)
                 /* Leave the last edge scalar for gap-match costing. */
+#ifdef HAVE_WIM_AVX2
+                if(c->vector_parse && c->avx2 && !c->fast_parse && next_len+8<=cache_ptr->length)
+                    next_len+=edges8(cur_node+next_len,&c->costs.match_cost[offset_slot][next_len-2],
+                         base_cost,(adjusted_offset<<OPTIMUM_OFFSET_SHIFT)|next_len,cache_ptr->length-next_len,0);
+#endif
                 if(c->vector_parse && !c->fast_parse)
                     for(;next_len+4<=cache_ptr->length;next_len+=4)
                         v6_edges(cur_node+next_len,&c->costs.match_cost[offset_slot][next_len-2],
@@ -2347,7 +2389,7 @@ lzx_compress_near_optimal(struct lzx_compressor * restrict c,
                             return;
                         }
                         if(alt && len>3){
-                            unsigned shorter=lz_extend(in_next,in_next-alt,3,len);
+                            unsigned shorter=in_next[3]==(in_next-alt)[3] ? lz_extend(in_next,in_next-alt,4,len) : 3;
                             if(shorter<len){
                                 lz_matchptr->length=shorter;
                                 lz_matchptr->offset=alt;
@@ -3005,6 +3047,11 @@ lzx_create_compressor(size_t max_bufsize, unsigned compression_level,
     c->metrics.enabled=wgpu_metrics_enabled();
     c->metrics.vector=wgpu_vector();
     c->vector_parse=0;
+    c->avx2=0;
+#ifdef HAVE_WIM_AVX2
+    const char *wide=getenv("WIMLIB_GPU_AVX2");
+    c->avx2=wide && !strcmp(wide,"1") && __builtin_cpu_supports("avx2");
+#endif
     c->fast_enabled=wgpu_fast();
     c->prefetch_matches=0;
 #ifdef _WIN32

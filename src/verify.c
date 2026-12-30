@@ -21,7 +21,7 @@
  * along with this file; if not, see https://www.gnu.org/licenses/.
  */
 
-#include "live.h"
+#include "adaptive.h"
 #include "gpu_io.h"
 #ifdef HAVE_CONFIG_H
 #  include "config.h"
@@ -60,6 +60,7 @@ verify_continue_blob(const struct blob_descriptor *blob, u64 offset,
 
 	progress->verify_streams.completed_bytes += size;
     LIVE_ADD(LV_VERIFY,size);
+    verify_advance(size);
 
 	if (progress->verify_streams.completed_bytes >= ctx->next_progress) {
 
@@ -171,10 +172,12 @@ wimlib_verify_wim(WIMStruct *wim, int verify_flags)
 	if (ret)
 		return ret;
 
-	wgpu_io_begin();
+	verify_control_begin();
+    wgpu_io_begin();
     ret = read_blob_list(&blob_list,
 			      offsetof(struct blob_descriptor, extraction_list),
 			      &cbs, VERIFY_BLOB_HASHES);
     wgpu_io_end();
+    verify_control_end();
     return ret;
 }
