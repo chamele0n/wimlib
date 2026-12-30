@@ -37,6 +37,14 @@
 #include "wimlib/sha1.h"
 #include "wimlib/wim.h"
 #include "wimlib/write.h"
+#ifdef _WIN32
+#include <stdlib.h>
+#include <stdio.h>
+#include <wchar.h>
+#include "wimlib/util.h"
+#include "gpu_io.h"
+#include "lzx_gpu.h"
+#endif
 
 /* Size, in bytes, of each SHA1-summed chunk, when wimlib writes integrity
  * information. */
@@ -82,6 +90,66 @@ calculate_chunk_sha1(struct filedes *in_fd, size_t this_chunk_size,
 	return 0;
 }
 
+
+/* Preserve WIM integrity-table boundaries and progress ordering. Read each
+ * group on the caller and hash independent complete regions concurrently.
+ * Partial regions, reuse and allocation failure keep the serial path. */
+#ifdef _WIN32
+struct integrity76 {
+    struct decode_lanes *team;
+    u8 *data;
+    size_t size;
+    u32 first,count,width;
+    u8 hash[4][SHA1_HASH_SIZE];
+};
+static void integrity_worker76(void *p,unsigned i)
+{
+    struct integrity76 *a=p;
+    sha1(a->data+i*a->size,a->size,a->hash[i]);
+}
+static void integrity_start76(struct integrity76 *a,size_t size,u32 count)
+{
+    const char *v=getenv("WIMLIB_GPU_INTEGRITY_THREADS");
+    unsigned width=v?(unsigned)strtoul(v,NULL,10):1;
+    if(width<2 || width>4 || count<width || !size || size>INTEGRITY_CHUNK_SIZE)return;
+    a->data=MALLOC(width*size);
+    if(a->data){
+        a->size=size;a->width=width;
+        a->team=wgpu_team_create();
+    }
+}
+static void integrity_end76(struct integrity76 *a)
+{
+    wgpu_team_free(a->team);
+    FREE(a->data);
+}
+static int grouped76(struct integrity76 *a,struct filedes *fd,size_t size,
+                     off_t offset,u8 *out,u32 index,u32 total)
+{
+    if(!a->data || size!=a->size || index+1==total)
+        return calculate_chunk_sha1(fd,size,offset,out);
+    if(!a->count || index<a->first || index-a->first>=a->count){
+        a->first=index;a->count=min(a->width,total-1-index);
+        int ret=full_pread(fd,a->data,a->count*size,offset);
+        if(ret)return ret;
+        wgpu_team_start(a->team,integrity_worker76,a,a->count,0);
+        wgpu_team_wait(a->team);
+    }
+    copy_hash(out,a->hash[index-a->first]);
+    return 0;
+}
+#define GROUP_START(sz,n) struct integrity76 group76={0}; integrity_start76(&group76,sz,n)
+#define GROUP_HASH(fd,sz,off,out,i,n) grouped76(&group76,fd,sz,off,out,i,n)
+#define GROUP_END() integrity_end76(&group76)
+#define TABLE_TICK() unsigned long long start76=wgpu_metrics_enabled()?wgpu_now():0
+#define TABLE_DONE(kind) do{if(start76)fwprintf(stderr,L"[integrity] %hs tableNs=%llu status=%d\n",kind,wgpu_now()-start76,ret);}while(0)
+#else
+#define GROUP_START(sz,n) ((void)0)
+#define GROUP_HASH(fd,sz,off,out,i,n) calculate_chunk_sha1(fd,sz,off,out)
+#define GROUP_END() ((void)0)
+#define TABLE_TICK() ((void)0)
+#define TABLE_DONE(kind) ((void)0)
+#endif
 
 /*
  * read_integrity_table: -  Reads the integrity table from a WIM file.
@@ -222,6 +290,7 @@ calculate_integrity_table(struct filedes *in_fd,
 	progress.integrity.chunk_size       = chunk_size;
 	progress.integrity.filename         = NULL;
 
+    GROUP_START(chunk_size,old_table?0:new_num_chunks);
 	ret = call_progress(progfunc, WIMLIB_PROGRESS_MSG_CALC_INTEGRITY,
 			    &progress, progctx);
 	if (ret)
@@ -242,8 +311,7 @@ calculate_integrity_table(struct filedes *in_fd,
 			copy_hash(new_table->sha1sums[i], old_table->sha1sums[i]);
 		} else {
 			/* Calculate the SHA1 message digest of this chunk */
-			ret = calculate_chunk_sha1(in_fd, this_chunk_size,
-						   offset, new_table->sha1sums[i]);
+			ret = GROUP_HASH(in_fd,this_chunk_size,offset,new_table->sha1sums[i],i,new_num_chunks);
 			if (ret)
 				goto out_free_new_table;
 		}
@@ -256,10 +324,12 @@ calculate_integrity_table(struct filedes *in_fd,
 		if (ret)
 			goto out_free_new_table;
 	}
+    GROUP_END();
 	*integrity_table_ret = new_table;
 	return 0;
 
 out_free_new_table:
+    GROUP_END();
 	FREE(new_table);
 	return ret;
 }
@@ -305,9 +375,11 @@ write_integrity_table(WIMStruct *wim,
 
 	wimlib_assert(old_blob_table_end <= new_blob_table_end);
 
+    TABLE_TICK();
 	ret = calculate_integrity_table(&wim->out_fd, new_blob_table_end,
 					old_table, old_blob_table_end,
 					&new_table, wim->progfunc, wim->progctx);
+    TABLE_DONE("create");
 	if (ret)
 		return ret;
 
@@ -374,6 +446,7 @@ verify_integrity(struct filedes *in_fd, const tchar *filename,
 	if (ret)
 		return ret;
 
+    GROUP_START(table->chunk_size,table->num_entries);
 	for (u32 i = 0; i < table->num_entries; i++) {
 		size_t this_chunk_size;
 		if (i == table->num_entries - 1)
@@ -382,23 +455,22 @@ verify_integrity(struct filedes *in_fd, const tchar *filename,
 		else
 			this_chunk_size = table->chunk_size;
 
-		ret = calculate_chunk_sha1(in_fd, this_chunk_size, offset, sha1_md);
-		if (ret)
-			return ret;
-
-		if (!hashes_equal(sha1_md, table->sha1sums[i]))
-			return WIM_INTEGRITY_NOT_OK;
-
-		offset += this_chunk_size;
+		ret = GROUP_HASH(in_fd,this_chunk_size,offset,sha1_md,i,table->num_entries);
+        if(ret)break;
+        if(!hashes_equal(sha1_md,table->sha1sums[i])){
+            ret=WIM_INTEGRITY_NOT_OK;
+            break;
+        }
+        offset += this_chunk_size;
 		progress.integrity.completed_chunks++;
 		progress.integrity.completed_bytes += this_chunk_size;
 
 		ret = call_progress(progfunc, WIMLIB_PROGRESS_MSG_VERIFY_INTEGRITY,
 				    &progress, progctx);
-		if (ret)
-			return ret;
-	}
-	return WIM_INTEGRITY_OK;
+        if(ret)break;
+    }
+    GROUP_END();
+    return ret;
 }
 
 
@@ -445,8 +517,10 @@ check_wim_integrity(WIMStruct *wim)
 	ret = read_integrity_table(wim, bytes_to_check, &table);
 	if (ret)
 		return ret;
+    TABLE_TICK();
 	ret = verify_integrity(&wim->in_fd, wim->filename, table,
 			       bytes_to_check, wim->progfunc, wim->progctx);
+    TABLE_DONE("check");
 	FREE(table);
 	return ret;
 }

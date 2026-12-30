@@ -1,10 +1,96 @@
-# V7.5 Windows x64 GPU experiments
+# V7.6 Windows x64 GPU experiments
 
 Use a fresh folder without spaces. Keep each executable with its own DLLs.
 These examples use Windows PowerShell 5.1 and the MSYS2 CLANG64 setup from
 V6. Install the vendor's OpenCL GPU runtime. The standard build does not
 require the CUDA toolkit. The executable defaults to CPU compression outside
 the benchmark scripts. All experimental modes produce normal LZX streams.
+
+## V7.6 first run
+
+Use Windows PowerShell 5.1 in a new folder. The V7.5 PerfMon categories
+are unchanged. OpenCL is optional. The CUDA toolkit is unnecessary.
+
+    Set-Location "$HOME\Desktop\wimlib-v7.6"
+    .\Build-Windows.ps1
+    $v76 = @{
+        SourceWim='E:\sources\install.wim'
+        Threads=20; BatchChunks=64; Buffers=3; QueueDepth=8; WorkChunks=4
+        Quality='Short'; Layout='Compact'; ParallelDecode=$true
+        DecodeThreads=4; DecodeBatch=64; VerifyThreads=8; VerifyBatch=64
+        OverlapVerify=$true; Iterations=1; PublishCounters=$true; Telemetry=$true
+    }
+
+Omit PublishCounters if the two categories are not registered. Omit
+Telemetry on machines without nvidia-smi. Use an unmodified copy of a
+known-good WIM and keep the original. Start with these read-only tests.
+
+    .\Test-RealWim.ps1 @v76 -VerifyOnly
+    .\Test-RealWim.ps1 @v76 -VerifyOnly -CrossCheck
+
+CrossCheck uses OpenCL for eligible resources, compares each resulting
+digest against the WIM, then runs normal CPU stream verification on the
+entire image. It requires at least one GPU-verified stream. A digest mismatch
+fails the run. Stop on any error and retain the .err log. This run includes
+both implementations and should be excluded from speed comparisons.
+
+After it passes, isolate the two changes.
+
+    .\Test-RealWim.ps1 @v76 -VerifyOnly -ResidentVerify
+    .\Test-RealWim.ps1 @v76 -VerifyOnly -IntegrityThreads 4
+
+The experimental resident path reads independent compressed, non-solid
+32 KiB LZX resources up to 256 KiB each. A bounded batch holds up to 512
+chunks and 16 MiB of output. The GPU decodes verbatim and aligned blocks,
+handles stored chunks, undoes E8 translations and hashes whole streams in
+device memory. Only a status byte per chunk and 20 digest bytes per stream
+come back. The original CPU verifier handles other resources, unsupported
+blocks and device fallback. A mismatch with a stored digest is always
+fatal. Inspect ResidentStatus, GpuVerifiedPct, RetryChunks and transfer
+counts in verification.csv. GpuVerifiedPct measures bytes, not device load.
+The GPU pass and CPU remainder are sequential. A second file traversal and
+OpenCL initialization may outweigh any savings. This experiment does not
+change extraction, apply or the CPU input decoder used during export.
+
+IntegrityThreads controls a separate CPU path for the optional WIM integrity
+table. It batches independent regions for generation and checking. The
+default is 1. Up to 4 threads use up to 40 MiB of scratch space. Old table
+reuse, unusually large chunks, the last region and memory fallback retain
+the serial implementation. TableCreateMs and TableCheckMs are included in
+the surrounding timings. An image without a table has no table check.
+
+### End-to-end comparison
+
+    .\Test-RealWim.ps1 @v76 -GpuRank -GpuParse
+    .\Test-RealWim.ps1 @v76 -GpuRank -GpuParse -ResidentVerify -IntegrityThreads 4
+    .\Test-RealWim.ps1 @v76 -CpuOnly -Adaptive -MinThreads 12 -ExploreWorkers -NoProfileCache
+
+Each export suite checks the source once with the CPU stream verifier.
+ResidentVerify applies to V7.6 GPU outputs and to VerifyOnly. CPU outputs
+keep CPU verification. IntegrityThreads applies to both sides. CombinedSec
+is export plus output verification. WorkflowSec adds the shared source
+check once to each row to estimate a single-image workflow. It excludes
+information queries, DISM and ISO mastering. Repeat promising combinations
+three times with identical monitoring. CPU-only adaptive runs use the
+existing worker and memory controller with no GPU dispatch lanes. One
+thread and serial compression do not start the controller.
+
+### Windows command line
+
+    $exe = ".\wimlib-1.14.5-gpu-v7.6-windows-x86_64-bin\wimlib-imagex.exe"
+    & $exe verify E:\sources\install.wim --gpu-crosscheck
+    & $exe verify E:\sources\install.wim --gpu-verify
+    & $exe export E:\sources\install.wim all .\gpu-test.wim --recompress --compress=LZX:50 --chunk-size=32768 --gpu --adaptive-workers
+    & $exe export E:\sources\install.wim all .\cpu-test.wim --recompress --compress=LZX:50 --chunk-size=32768 --cpu-only --adaptive-workers
+
+Use new output filenames. The default remains CPU compression in a clean
+environment. --gpu selects OpenCL Short Compact for eligible compression.
+It does not force recompression or enable the experimental verifier.
+--cpu-only disables GPU compression and resident verification. Place the
+new options after the command and before any -- operand separator.
+--adaptive-workers is independent of GPU selection. The PowerShell
+benchmark sets equivalent process-local controls and exposes more tuning
+options. Windows package installation and cleanup stay with DISM.
 
 ## V7.5 test sequence
 
@@ -101,7 +187,7 @@ times and verified bytes before adopting any configuration.
 
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v7.5"
+    Set-Location "$HOME\Desktop\wimlib-v7.6"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -441,7 +527,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.5-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.6-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 

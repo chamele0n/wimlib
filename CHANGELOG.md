@@ -6,6 +6,27 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## V7.6 — Experimental Windows preview
+
+- Add an opt-in OpenCL verification pass for whole non-solid 32 KiB LZX
+  resources up to 256 KiB. Keep decoded bytes on the GPU through E8
+  translation and SHA-1 calculation. Return status and digests to the host.
+  Preserve CPU handling of unsupported resources and fail on hash mismatch.
+- Add a cross-check mode that also runs the original CPU stream verifier,
+  requires GPU coverage and reports GPU bytes, transfers and retry counts.
+- Optionally hash independent WIM integrity-table regions with 2–4 CPU
+  workers for creation and verification. Retain single-thread defaults.
+- Add Windows imagex flags --gpu, --cpu-only, --adaptive-workers,
+  --gpu-verify and --gpu-crosscheck. Enable CPU-only worker adaptation
+  without a GPU dispatch queue. Keep the V7.5 acceleration options.
+- Report source verification, output verification, integrity timing and
+  estimated full WIM workflow time in Test-RealWim.ps1. Existing PerfMon
+  registration remains valid. CU installation and cleanup are unchanged.
+- Local checks included small Intel OpenCL decoder and independent Windows
+  digest comparisons, malformed input, scheduler simulations, CPU controller
+  startup and PowerShell mock routing. Full CLANG64 build, NVIDIA execution,
+  real WIM compatibility and performance remain unvalidated.
+
 ## V7.5 — Experimental Windows preview
 
 - Give each dispatcher one to four independent result slots. Keep the

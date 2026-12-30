@@ -33,6 +33,17 @@
 #include "wimlib/metadata.h"
 #include "wimlib/progress.h"
 #include "wimlib/security.h"
+#ifdef _WIN32
+#include <stdlib.h>
+#include <stdio.h>
+#include <wchar.h>
+#include "wimlib/file_io.h"
+#include "wimlib/resource.h"
+#include "wimlib/sha1.h"
+#include "wimlib/endianness.h"
+#include "wimlib/wim.h"
+#include "wimlib/util.h"
+#endif
 
 static int
 append_blob_to_list(struct blob_descriptor *blob, void *_list)
@@ -76,6 +87,126 @@ verify_continue_blob(const struct blob_descriptor *blob, u64 offset,
 	}
 	return 0;
 }
+
+#ifdef _WIN32
+/* Only verify owns this temporary list. An eligible stream is removed only
+ * after its full decoded digest matches. All others follow read_blob_list. */
+struct verify76 {
+    struct resident_batch b;
+    struct blob_descriptor *blob[RES_COUNT];
+    unsigned first[RES_COUNT];
+    unsigned long long verified, matched;
+    int crosscheck;
+};
+static int
+queue76(struct verify76 *q, struct blob_descriptor *blob)
+{
+    struct resident_batch *b=&q->b;
+    if(blob->blob_location!=BLOB_IN_WIM || !blob->size || blob->size>RES_LIMIT ||
+       blob->offset_in_res || blob->unhashed)return 0;
+    const struct wim_resource_descriptor *r=blob->rdesc;
+    if(r->is_pipable || r->uncompressed_size!=blob->size ||
+       r->flags!=WIM_RESHDR_FLAG_COMPRESSED || r->chunk_size!=32768 ||
+       r->compression_type!=WIMLIB_COMPRESSION_TYPE_LZX ||
+       !r->size_in_wim || r->size_in_wim>RES_LIMIT+32 ||
+       r->offset_in_wim>0x7fffffffffffffffULL-r->size_in_wim)return 0;
+    unsigned n=(unsigned)((blob->size+32767)/32768), header=4*(n-1);
+    if(r->size_in_wim<=header)return 0;
+    if(b->chunks+n>RES_COUNT || b->output+blob->size>RES_BYTES ||
+       b->bytes+r->size_in_wim>RES_BYTES)return 1;
+    u8 *p=b->input+b->bytes;
+    unsigned long long tick=wgpu_io_start();
+    int ret=full_pread(&r->wim->in_fd,p,r->size_in_wim,r->offset_in_wim);
+    wgpu_io_stop(0,tick);
+    if(ret)return 0;
+    unsigned prev=0, size=(unsigned)r->size_in_wim-header;
+    for(unsigned k=0;k<n;k++){
+        unsigned end=size;
+        if(k+1<n){
+            le32 field;
+            memcpy(&field,p+k*4,4);
+            end=le32_to_cpu(field);
+        }
+        unsigned len=(unsigned)blob->size-k*32768;
+        if(len>32768)len=32768;
+        if(end<=prev || end>size || end-prev>len)return 0;
+        unsigned *d=b->desc[b->chunks+k];
+        d[0]=b->bytes+header+prev;d[1]=end-prev;
+        d[2]=b->output+k*32768;d[3]=len;
+        prev=end;
+    }
+    unsigned j=b->streams++;
+    q->blob[j]=blob;q->first[j]=b->chunks;
+    b->ranges[j][0]=b->output;b->ranges[j][1]=(unsigned)blob->size;
+    b->chunks+=n;b->output+=(unsigned)blob->size;b->bytes+=(unsigned)r->size_in_wim;
+    return 0;
+}
+static int
+flush76(struct verify76 *q,struct resident76 *g,struct verify_blob_list_ctx *ctx,int *failed)
+{
+    struct resident_batch *b=&q->b;
+    if(!b->streams)return 0;
+    if(resident_run(g,b)){
+        *failed=1;
+        fwprintf(stderr,L"[resident] device failure, verifying remaining streams on CPU\n");
+        return 0;
+    }
+    for(unsigned j=0;j<b->streams;j++){
+        struct blob_descriptor *blob=q->blob[j];
+        unsigned end=j+1<b->streams?q->first[j+1]:b->chunks;
+        unsigned k=q->first[j];
+        while(k<end && b->ok[k])k++;
+        if(k<end)continue;
+        if(!hashes_equal(b->hashes[j],blob->hash)){
+            fwprintf(stderr,L"[resident] digest mismatch, retry with CPU verification\n");
+            return WIMLIB_ERR_INVALID_RESOURCE_HASH;
+        }
+        q->verified+=blob->size;q->matched++;
+        if(q->crosscheck)continue;
+        blob->corrupted=0;
+        list_del(&blob->extraction_list);
+        LIVE_ADD(LV_DECODE,blob->size);
+        int ret=verify_continue_blob(blob,0,NULL,(size_t)blob->size,ctx);
+        if(ret)return ret;
+    }
+    b->streams=b->chunks=b->output=b->bytes=0;
+    return 0;
+}
+static int
+verify_resident76(struct list_head *list,struct verify_blob_list_ctx *ctx)
+{
+    const char *request=getenv("WIMLIB_GPU_RESIDENT");
+    if(!request || strcmp(request,"1"))return 0;
+    const char *mode=getenv("WIMLIB_GPU_CROSSCHECK");
+    int compare=mode && !strcmp(mode,"1");
+    struct resident76 *g=resident_open();
+    if(!g)return compare?WIMLIB_ERR_UNSUPPORTED:0;
+    struct verify76 *q=CALLOC(1,sizeof(*q));
+    int ret=0,failed=0;
+    if(q){
+        q->crosscheck=compare;
+        ret=sort_blob_list_by_sequential_order(list,offsetof(struct blob_descriptor,extraction_list));
+        struct list_head *node=list->next;
+        while(!ret && !failed && node!=list){
+            struct blob_descriptor *blob=list_entry(node,struct blob_descriptor,extraction_list);
+            if(queue76(q,blob))
+                ret=flush76(q,g,ctx,&failed);
+            else node=node->next;
+        }
+        if(!ret && !failed)ret=flush76(q,g,ctx,&failed);
+        fwprintf(stderr,L"[resident] streams=%llu verified=%llu crosscheck=%d failed=%d totalBytes=%llu\n",
+                 q->matched,q->verified,q->crosscheck,failed,
+                 (unsigned long long)ctx->progress->verify_streams.total_bytes);
+        if(!ret && compare && (!q->matched || failed)){
+            fwprintf(stderr,L"[resident] cross-check requires a working GPU and eligible resources\n");
+            ret=WIMLIB_ERR_UNSUPPORTED;
+        }
+        FREE(q);
+    }else if(compare)ret=WIMLIB_ERR_NOMEM;
+    resident_close(g);
+    return ret;
+}
+#endif
 
 static int
 verify_file_data_present(struct wim_image_metadata *imd,
@@ -174,7 +305,10 @@ wimlib_verify_wim(WIMStruct *wim, int verify_flags)
 
 	verify_control_begin();
     wgpu_io_begin();
-    ret = read_blob_list(&blob_list,
+#ifdef _WIN32
+    ret=verify_resident76(&blob_list,&ctx);
+#endif
+    if(!ret)ret = read_blob_list(&blob_list,
 			      offsetof(struct blob_descriptor, extraction_list),
 			      &cbs, VERIFY_BLOB_HASHES);
     wgpu_io_end();

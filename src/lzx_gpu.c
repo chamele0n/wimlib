@@ -334,7 +334,7 @@ static void drop_runtime(struct runtime *g,unsigned worker)
     free(g);
 }
 
-static struct runtime *make_runtime(unsigned worker)
+static struct runtime *make_runtime(unsigned worker,const char *src)
 {
     struct runtime *g=calloc(1,sizeof(*g));
     cl_int err=0;
@@ -395,7 +395,7 @@ static struct runtime *make_runtime(unsigned worker)
     if (!dev) {host_error(worker,"NoMatchingDevice",0);goto fail;}
     g->ctx=g->clCreateContext(NULL,1,&dev,NULL,NULL,&err);
     if (cl_failed(worker,"clCreateContext",err) || !g->ctx) goto fail;
-    const char *src=kernel_src;
+
     g->prog=g->clCreateProgramWithSource(g->ctx,1,&src,NULL,&err);
     if (cl_failed(worker,"clCreateProgramWithSource",err) || !g->prog) goto fail;
     if (cl_failed(worker,"clBuildProgram",g->clBuildProgram(g->prog,1,&dev,"-cl-std=CL1.2",NULL,NULL))) {
@@ -561,7 +561,7 @@ static int open_cuda(struct gpu_search *g)
     if(!n || n>=1000) return 0;
     wchar_t *base=wcsrchr(path,L'\\');
     if(!base) return 0;
-    wcscpy(base+1,L"wim-gpu-v7.5.dll");
+    wcscpy(base+1,L"wim-gpu-v7.6.dll");
     g->plugin=LoadLibraryExW(path,NULL,0x900);
     if(!g->plugin) return 0;
     int (*init)(void **,const char *,unsigned,unsigned,unsigned char **,unsigned char **);
@@ -693,7 +693,7 @@ static struct gpu_search *create_gpu(unsigned depth,unsigned *id,int lane)
         fwprintf(stderr,L"[wim-gpu] CUDA unavailable, using OpenCL\n");
     }
     AcquireSRWLockExclusive(&rt_lock);
-    if (!shared) shared=make_runtime(worker);
+    if (!shared) shared=make_runtime(worker,kernel_src);
     struct runtime *r=g->rt=shared;
     if (r) ++r->refs;
     ReleaseSRWLockExclusive(&rt_lock);
@@ -1079,6 +1079,8 @@ fail:
 #define WINDOW_BYTES (512u*1024u)
 
 /* The caller owns lane zero. Never leave a callback using stack storage. */
+#include "gpu_resident.h"
+
 struct decode_lanes {
     void (*decode)(void *,unsigned);
     void *batch;

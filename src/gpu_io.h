@@ -1,6 +1,18 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #pragma once
 #ifdef _WIN32
+#define RES_COUNT 512u
+#define RES_BYTES (16u*1024u*1024u)
+#define RES_LIMIT (256u*1024u)
+struct resident76;
+struct resident_batch {
+    unsigned chunks,streams,bytes,output;
+    unsigned desc[RES_COUNT][4], ranges[RES_COUNT][2];
+    unsigned char ok[RES_COUNT],hashes[RES_COUNT][20],input[RES_BYTES];
+};
+struct resident76 *resident_open(void);
+int resident_run(struct resident76 *,struct resident_batch *);
+void resident_close(struct resident76 *);
 struct decode_lanes;
 struct decode_lanes *wgpu_team_create(void);
 void wgpu_team_start(struct decode_lanes *,void (*)(void *,unsigned),void *,unsigned,int);

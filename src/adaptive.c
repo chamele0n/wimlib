@@ -96,6 +96,7 @@ struct tuning {
     volatile LONG dirty, failure, decoder;
     volatile LONG64 bytes, timings[TUNE_COUNT];
     LONG pipeline;
+    int cpu_only;
     LUID luid;
     int identified;
     char name[512];
@@ -465,7 +466,7 @@ static DWORD WINAPI monitor(void *arg)
 {
     struct tuning *t=arg;
     struct sensors s={0};
-    identify(t,&s);
+    if(!t->cpu_only)identify(t,&s);
     struct nv_reader nv={0};
     int tried_nv=0;
     int pdh_misses=0;
@@ -473,7 +474,7 @@ static DWORD WINAPI monitor(void *arg)
     if(open_status) fwprintf(stderr,L"[adaptive] open=0x%08lx\n",(unsigned long)open_status);
     if(!open_status){
         for(int i=0;i<COUNT;i++){
-            if(!paths[i] || i>=DISK_IN) continue;
+            if(!paths[i] || i>=DISK_IN || (t->cpu_only && (i==GPU || i==DEDICATED || i==SHARED)))continue;
             /* Use native wildcard paths on English installations and
              * English-to-local translation when the path is localized. */
             PDH_STATUS status=PDH_CSTATUS_NO_COUNTER;
@@ -503,7 +504,7 @@ static DWORD WINAPI monitor(void *arg)
         const char *source=x[GPU]>=0?"PDH":"unknown";
         const char *mem_source=x[DEDICATED]>=0?"PDH":"unknown";
         if(x[GPU]<0 || x[DEDICATED]<0) pdh_misses++; else pdh_misses=0;
-        if(pdh_misses>=2 && !tried_nv){
+        if(!t->cpu_only && pdh_misses>=2 && !tried_nv){
             tried_nv=1;
             nv_open(&nv,t->name);
         }
@@ -581,7 +582,7 @@ static DWORD WINAPI monitor(void *arg)
             t->c.seconds,why,rate,x[CPU],x[GPU],ram,vram,x[AVAILABLE],x[COMMIT],
             x[PAGEOUT],x[READS],x[DEDICATED],x[SHARED],budget,used,x[PRIVATE_BYTES],
             x[READY],x[UTILITY],x[READ_LATENCY],x[WRITE_LATENCY],x[DISK_QUEUE],
-            before.workers,p.workers,p.lanes,p.pool,p.batch,p.decode,t->pipeline,source,mem_source,
+            before.workers,p.workers,t->cpu_only?0:p.lanes,p.pool,t->cpu_only?0:p.batch,p.decode,t->pipeline,source,mem_source,
             t->c.axis[0].reason,t->c.axis[1].reason,t->c.axis[2].reason,t->c.axis[3].reason,
             period(&t->c),t->c.cfg.baseline,t->c.cost,sample.feed_idle,sample.parser_idle,
             sample.output_wait,sample.transfer,sample.decoding,before.batch,t->c.settle,
@@ -598,7 +599,8 @@ static DWORD WINAPI monitor(void *arg)
 struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned batch,
                           struct gpu_search *gpu)
 {
-    if(!SET(ADAPTIVE,0,0,1) || !workers || !lanes || !pool) return NULL;
+    if(!SET(ADAPTIVE,0,0,1) || !workers || !pool)return NULL;
+    if(!lanes && !SET(CPU_ADAPTIVE,0,0,1))return NULL;
     struct tuning *t=calloc(1,sizeof(*t));
     if(!t) return NULL;
     struct limits l={0};
@@ -607,6 +609,10 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
     l.depth=SET(RESULTS,1,1,4);
     l.explore=SET(EXPLORE,0,0,1);
     l.rejected=SET(REJECTED,0,0,64);
+    /* One inert lane keeps timing denominators valid. No GPU queue is
+     * created or used in CPU-only mode. */
+    t->cpu_only=!lanes;
+    if(!lanes){lanes=batch=1;l.depth=1;strcpy(t->name,"CPU");}
     l.lanes=lanes;l.pool=pool;l.batch=batch;
     t->pipeline=InterlockedIncrement(&sequence);
     l.work=lesser(l.batch,SET(WORK,4,1,256));
@@ -632,7 +638,7 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
     l.interval=SET(MONITOR_INTERVAL,10,2,60);
     l.gain=SET(GAIN,3,0,50);
     l.reserve_ram=SET(RESERVE_RAM,0,0,1048576);
-    l.reserve_vram=SET(RESERVE_VRAM,0,0,1048576);
+    l.reserve_vram=t->cpu_only?0:SET(RESERVE_VRAM,0,0,1048576);
     l.warm=SET(WARM,0,0,64);
     l.warm_cost=SET(WARM_COST,0,0,10000);
     MEMORYSTATUSEX ms={0};
@@ -642,7 +648,7 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
         l.warm=l.warm_batch=0;
     begin_control(&t->c,l);
     tune_wait(t,ORDER_WAIT,1,-1);
-    t->identified=wgpu_adapter(gpu,&t->luid,t->name,sizeof(t->name));
+    t->identified=gpu && wgpu_adapter(gpu,&t->luid,t->name,sizeof(t->name));
     publish(t);
     t->stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     if(t->stop) t->thread=CreateThread(NULL,0,monitor,t,0,NULL);

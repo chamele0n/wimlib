@@ -1,15 +1,14 @@
 # wimlib GPU fork for Windows
 
-Experimental V7.5 source based on wimlib 1.14.5. See the
+Experimental V7.6 source based on wimlib 1.14.5. See the
 [Windows build and benchmark guide](GPU-START-HERE.md) and
 [fork changelog](CHANGELOG.md). GPU acceleration is opt-in for
 32 KiB LZX compression. Standard CPU operation remains the default.
 
-V7.5 adds bounded result staging, optional AVX2 edge costing, experimental
-OpenCL candidate ranking, pipelined verification and adaptive worker probes.
-The existing wimlib GPU category stays intact. Run WimPerfMon.ps1 -Install
-once elevated to add wimlib GPU Pipeline before publishing. See the
-[V7.5 comparison sequence](GPU-START-HERE.md#v75-test-sequence).
+V7.6 adds experimental OpenCL verification with device-resident LZX decoding,
+E8 translation and per-stream digest calculation. Parallel integrity-table
+processing and adaptive CPU-only compression are independent options.
+See the [V7.6 validation sequence](GPU-START-HERE.md#v76-first-run).
 
 # Upstream introduction
 

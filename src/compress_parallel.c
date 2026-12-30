@@ -595,6 +595,8 @@ static void apply_control(struct parallel_chunk_compressor *ctx)
     struct tune_state *s=&ctx->target;
     if(tune_snapshot(ctx->tuner,s)){
         set_limit(&ctx->chunks_to_compress_queue,s->workers,ctx->tuner,PARSER_IDLE);
+        LIVE_SET(LV_TARGET,s->workers);
+        if(ctx->started_lanes){
         mutex_lock(&ctx->gpu_queue.lock);
         ctx->gpu_queue.depth=s->depth?s->depth:1;
         condvar_broadcast(&ctx->gpu_queue.space_avail_cond);
@@ -604,7 +606,8 @@ static void apply_control(struct parallel_chunk_compressor *ctx)
         unsigned batch=max(s->batch,ctx->work);
         if(ctx->pending_chunks>=batch) flush_batch(ctx);
         ctx->batch=batch;
-        LIVE_SET(LV_BATCH,batch);LIVE_SET(LV_TARGET,s->workers);LIVE_SET(LV_LANES,s->lanes);
+        LIVE_SET(LV_BATCH,batch);LIVE_SET(LV_LANES,s->lanes);
+        }
     }
     /* Only the producer touches these lists. Keep the descriptor array
      * stable and never reclaim submitted, borrowed or in-flight buffers. */
@@ -950,6 +953,8 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
     if(ctx->started_lanes)
         ctx->tuner=tune_start(ctx->num_started_threads,ctx->started_lanes,
             ctx->live,ctx->batch,ctx->lanes[0].results[0].gpu);
+    else if(setting("WIMLIB_GPU_CPU_ADAPTIVE",0,1))
+        ctx->tuner=tune_start(ctx->num_started_threads,0,ctx->live,0,NULL);
     /* No jobs have been submitted yet. The first queue handoff publishes
      * these pointers. Stop the sampler only after joining all workers. */
     for(i=0;i<ctx->started_lanes;i++) ctx->lanes[i].tuner=ctx->tuner;

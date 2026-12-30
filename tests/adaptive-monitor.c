@@ -26,6 +26,10 @@ int main(void)
         Sleep(100);
     }
     tune_stop(t);
+    _putenv("WIMLIB_GPU_CPU_ADAPTIVE=1");
+    t=tune_start(8,0,32,0,NULL);
+    assert(t && tune_snapshot(t,&s) && s.workers==2);
+    tune_stop(t);
     live_stop();
     return 0;
 }

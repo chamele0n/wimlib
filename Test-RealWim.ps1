@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.5-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.6-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -56,6 +56,10 @@ param(
     [switch]$Telemetry,
     [switch]$PublishCounters,
     [switch]$LiveMetrics,
+    [switch]$CpuOnly,
+    [switch]$ResidentVerify,
+    [switch]$CrossCheck,
+    [ValidateRange(1,4)][int]$IntegrityThreads=1,
     [switch]$VerifyOnly,
     [switch]$PackOffsets,
     [switch]$PruneRuns,
@@ -76,13 +80,49 @@ param(
     [switch]$KeepOutputs
 )
 $ErrorActionPreference='Stop'
+if($CrossCheck){$ResidentVerify=$true}
+if($CpuOnly -and ($ResidentVerify -or $V6Exe -or $AutoTune -or $GpuParse -or $GpuRank)){throw 'Conflicting CPU-only settings.'}
+if($ResidentVerify -and $Backend -ne 'OpenCL'){throw 'Resident verification requires OpenCL.'}
+function Read-VerificationStats([string]$text,[bool]$requested){
+    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L}
+    $table=[regex]::Match($text,'\[integrity\] check tableNs=(\d+)')
+    if($table.Success){$stats.TableCheckMs=[math]::Round([long]$table.Groups[1].Value/1e6,3)}
+    if($requested){
+        $stats.ResidentStatus='CPU fallback'
+        $counts=[regex]::Match($text,'\[resident\] streams=(\d+) verified=(\d+) crosscheck=(\d+) failed=(\d+)')
+        $traffic=[regex]::Match($text,'\[resident\] batches=\d+ decoded=\d+ uploaded=(\d+) downloaded=(\d+) retried=(\d+)')
+        if($counts.Success){
+            $stats.ResidentStreams=[long]$counts.Groups[1].Value
+            $stats.GpuVerifiedBytes=[long]$counts.Groups[2].Value
+            $total=[regex]::Match($text,'\[resident\] streams=.*totalBytes=(\d+)')
+            if($total.Success -and [long]$total.Groups[1].Value -gt 0){
+                $stats.GpuVerifiedPct=[math]::Round(100.0*$stats.GpuVerifiedBytes/[long]$total.Groups[1].Value,2)
+            }
+            if($stats.GpuVerifiedBytes){
+                $stats.ResidentStatus=if($counts.Groups[4].Value -eq '1'){'Device error'}elseif($counts.Groups[3].Value -eq '1'){'Crosscheck'}else{'GPU assisted'}
+            }
+        }
+        if($traffic.Success){
+            $stats.ResidentUploadBytes=[long]$traffic.Groups[1].Value
+            $stats.ResidentDownloadBytes=[long]$traffic.Groups[2].Value
+            $stats.RetryChunks=[long]$traffic.Groups[3].Value
+        }
+        if($stats.ResidentStatus -in 'CPU fallback','Device error'){
+            Write-Warning 'Incomplete or missing resident verification. Check the verify stderr log.'
+            if($CrossCheck){throw 'Cross-check requires successful GPU coverage.'}
+        }
+        Write-Host ("{0} | GPU verified {1:N2} MiB ($($stats.GpuVerifiedPct)%) across {2} streams | returned {3:N1} KiB | CPU retry chunks {4}" -f $stats.ResidentStatus,($stats.GpuVerifiedBytes/1MB),$stats.ResidentStreams,($stats.ResidentDownloadBytes/1KB),$stats.RetryChunks)
+    }
+    return $stats
+}
+
 . "$PSScriptRoot\WimAdaptive.ps1"
 $policy=New-WimPolicy $PSBoundParameters ([int]@($Threads)[0]) $Device $Backend
 if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.5 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.6 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
@@ -145,6 +185,18 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
     if($session74){$session74.Begin($phase)}
     if($observe){$envs['WIMLIB_GPU_LIVE']='1'}
     $checking=$phase -in 1,5
+    if($Program -eq $v7){
+        $envs['WIMLIB_GPU_INTEGRITY_THREADS']="$IntegrityThreads"
+        if($ResidentVerify -and $checking -and ($VerifyOnly -or ($Label -like 'GPU-*-verify' -and $Label -notlike 'GPU-V6-*'))){
+            $envs['WIMLIB_GPU_RESIDENT']='1'
+            $envs['WIMLIB_GPU_CROSSCHECK']="$([int][bool]$CrossCheck)"
+        }
+        if($CpuOnly -and $policy.Enabled -and $phase -eq 3){
+            $script:runCache=Set-WimPolicy $envs $policy "cpu-$ParallelDecode-$DecodeBatch-$Index" $n
+            $envs['WIMLIB_GPU_CPU_ADAPTIVE']='1'
+            $envs['WIMLIB_GPU_EXPLORE']="$([int][bool]$ExploreWorkers)"
+        }
+    }
     if($checking -and $Program -eq $v7){
         $envs['WIMLIB_GPU_VERIFY_AUTO']="$([int]$AdaptiveVerify.IsPresent)"
         $envs['WIMLIB_GPU_OVERLAP']="$([int]$OverlapVerify.IsPresent)"
@@ -216,7 +268,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             if($snapshots.Count){
                 $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
                 if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
-            }else{Write-Warning "No native observations for $Label. Check the V7.5 build."}
+            }else{Write-Warning "No native observations for $Label. Check the V7.6 build."}
             if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
         }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}
@@ -267,13 +319,14 @@ if($VerifyOnly){
             foreach($m in [regex]::Matches($raw,"\b$($key)Ns=(\d+)")){$ns+=[long]$m.Groups[1].Value}
             $verifyRow["$($key)Ms"]=[math]::Round($ns/1e6,3)
         }
-        [pscustomobject]$verifyRow
+        $stats=Read-VerificationStats $raw ([bool]$ResidentVerify)
+        [pscustomobject]($verifyRow+$stats)
     }
     $timings | Export-Csv "$root\verification.csv" -NoTypeInformation -Encoding UTF8
     $timings | Format-Table -AutoSize
     return
 }
-$null=Invoke-WimTestStep source-verify @('verify',$src.FullName)
+$sourceSeconds=Invoke-WimTestStep source-verify @('verify',$src.FullName)
 $null=Invoke-WimTestStep source-info @('info',$src.FullName)
 $rows=@()
 $configs=[ordered]@{}
@@ -294,7 +347,8 @@ foreach($item in $Layout){
     }
 }
   }
-if(!@($configs.Keys | Where-Object {$_ -notin 'CPU','V6'}).Count){throw 'Tile and Adaptive require Short quality.'}
+if($CpuOnly){$configs=[ordered]@{CPU=$configs['CPU']}}
+elseif(!@($configs.Keys | Where-Object {$_ -notin 'CPU','V6'}).Count){throw 'Tile and Adaptive require Short quality.'}
 $order=@($configs.Keys)
 Write-Host "Running $($order.Count*$Iterations) verified exports."
 function Read-Total([string]$key){
@@ -325,6 +379,7 @@ for($i=1;$i -le $Iterations;$i++){
         $verifySec=Invoke-WimTestStep "$label-verify" @('verify',$file)
         $null=Invoke-WimTestStep "$label-info" @('info',$file)
         $diag=[IO.File]::ReadAllText("$root\$label-verify.err").Replace([string][char]0,'')
+        $vStats=Read-VerificationStats $diag ($ResidentVerify -and $mode -notin 'CPU','V6')
         $verifyRead=Read-Total readNs
         $verifyDecode=Read-Total decodeNs
         $verifyHash=Read-Total hashNs
@@ -345,10 +400,13 @@ for($i=1;$i -le $Iterations;$i++){
         if($status -notin 'CPU','GPU' -or $diag -match 'CPU fallback|OpenCL op='){Write-Warning "Inspect $label-export.err. Execution $status"}
         $actual=if($mode -eq 'CPU'){'CPU'}elseif($diag -match 'backend=CUDA' -and $diag -match 'CUDA unavailable'){'Mixed'}elseif($diag -match 'backend=CUDA'){'CUDA'}elseif($gpu){'OpenCL'}else{'None'}
         if($mode -notin 'CPU','V6' -and $Backend -ne $actual){Write-Warning "Requested $Backend, observed $actual"}
-        $live=$policy.Enabled -and $mode -notin 'CPU','V6'
-        if($live){Save-WimSamples $diag $root $label $script:runCache ($status -eq 'GPU' -and $actual -eq $Backend)}
+        $live=$policy.Enabled -and ($CpuOnly -or $mode -notin 'CPU','V6')
+        if($CpuOnly -and $live){Save-WimSamples $diag $root $label $script:runCache ($status -eq 'CPU')}
+        if($live -and !$CpuOnly){Save-WimSamples $diag $root $label $script:runCache ($status -eq 'GPU' -and $actual -eq $Backend)}
         $bytes=(Get-Item -LiteralPath $file).Length
         $r=[pscustomobject]@{
+            SourceVerifySec=$sourceSeconds;WorkflowSec=[math]::Round($sourceSeconds+$sec+$verifySec,4)
+            TableCreateMs=Read-Total tableNs
             VerifyReadMs=$verifyRead;VerifyDecodeMs=$verifyDecode;VerifyHashMs=$verifyHash
             ResultBuffers=$ResultBuffers;GpuRank=$GpuRank;Avx2Parser=$Avx2Parser;ExploreWorkers=$ExploreWorkers;GpuParse=$GpuParse;OverlapVerify=$OverlapVerify;AdaptiveVerify=$AdaptiveVerify
             LiveMetrics=[bool]$LiveMetrics;DecodeBatch=$DecodeBatch;VerifyBatch=$VerifyBatch
@@ -379,6 +437,7 @@ for($i=1;$i -le $Iterations;$i++){
             Write-Host "Read $($r.ReadMs) ms | decode $($r.DecodeMs) | hash $($r.HashMs) | write $($r.WriteMs) | short matches $($r.ShortHits) | alternatives $($r.Alternatives)"
         }
         Write-Host "$label $status $actual export $($r.Seconds)s verify $($r.VerifySeconds)s $($r.MiB) MiB"
+        foreach($k in $vStats.Keys){$r | Add-Member -NotePropertyName $k -NotePropertyValue $vStats[$k]}
         $rows+=$r
         $r | Export-Csv -LiteralPath "$root\results.csv" -NoTypeInformation -Append -Encoding UTF8
         if(!$KeepOutputs){Remove-Item -LiteralPath $file -Force}
@@ -401,6 +460,7 @@ $summary=foreach($group in ($rows | Group-Object Mode,Execution,Backend)){
     $bytes=Get-MedianValue $group.Group.Bytes
     [pscustomobject]@{
         Mode=$first.Mode;Execution=$first.Execution;Runs=$group.Count
+        WorkflowSec=Get-MedianValue $group.Group.WorkflowSec
         CombinedSec=Get-MedianValue @($group.Group | ForEach-Object {$_.Seconds+$_.VerifySeconds})
         Backend=$first.Backend;VerifySec=Get-MedianValue $group.Group.VerifySeconds
         DownloadGiB=[math]::Round((Get-MedianValue $group.Group.DownloadBytes)/1GB,3)
@@ -413,7 +473,7 @@ $summary=foreach($group in ($rows | Group-Object Mode,Execution,Backend)){
     }
 }
 $summary | Export-Csv -LiteralPath "$root\summary.csv" -NoTypeInformation -Encoding UTF8
-$summary | Format-Table Mode,Execution,Backend,Runs,Seconds,VerifySec,CombinedSec,GapMiB,DownloadGiB,TimeVsV6Pct -AutoSize
+$summary | Format-Table Mode,Execution,Backend,Runs,Seconds,VerifySec,CombinedSec,WorkflowSec,GapMiB,DownloadGiB,TimeVsV6Pct -AutoSize
 if($v6Sec){
     $best=$summary | Where-Object {$_.Execution -eq 'GPU' -and $_.Mode -ne 'V6' -and $_.Runs -eq $Iterations -and $_.Seconds -le $v6Sec} |
         Sort-Object MedianBytes,Seconds | Select-Object -First 1

@@ -4566,6 +4566,10 @@ usage(int cmd, FILE *fp)
 static void
 usage_all(FILE *fp)
 {
+#ifdef _WIN32
+    tfprintf(fp,T("Windows LZX compression: --gpu or --cpu-only, optional --adaptive-workers\n"
+                  "Experimental verify: --gpu-verify or --gpu-crosscheck\n"));
+#endif
 	tfprintf(fp, T("Usage:\n"));
 	for (int cmd = 0; cmd < CMD_MAX; cmd++) {
 		print_usage_string(cmd, fp);
@@ -4663,6 +4667,52 @@ main(int argc, tchar **argv)
 		}
 	}
 
+#ifdef _WIN32
+    /* Windows imagex flags use the same per-process switches as the PS harness.
+     * Preserve operands after --. The library remains opt-in for other callers. */
+    if(cmd!=CMD_NONE){
+        int gpu76=0,cpu76=0,adapt76=0,res76=0,check76=0,stop76=0,out76=1;
+        for(int i=1;i<argc;i++){
+            if(!wcscmp(argv[i],L"--"))stop76=1;
+            if(!stop76){
+                if(!wcscmp(argv[i],L"--gpu")){gpu76=1;continue;}
+                if(!wcscmp(argv[i],L"--cpu-only")){cpu76=1;continue;}
+                if(!wcscmp(argv[i],L"--adaptive-workers")){adapt76=1;continue;}
+                if(!wcscmp(argv[i],L"--gpu-verify")){res76=1;continue;}
+                if(!wcscmp(argv[i],L"--gpu-crosscheck")){check76=res76=1;continue;}
+            }
+            argv[out76++]=argv[i];
+        }
+        argc=out76;argv[argc]=NULL;
+        if((cpu76 && (gpu76 || res76)) || (res76 && cmd!=CMD_VERIFY) ||
+           (gpu76 && cmd==CMD_VERIFY && !res76)){
+            if(gpu76 && cmd==CMD_VERIFY)fwprintf(stderr,L"Use verify --gpu-verify or --gpu-crosscheck.\n");
+            fwprintf(stderr,L"Conflicting acceleration flags or invalid GPU verification command.\n");
+            return 2;
+        }
+        if(cpu76){
+            _putenv_s("WIMLIB_GPU","0");
+            _putenv_s("WIMLIB_GPU_RESIDENT","0");
+            _putenv_s("WIMLIB_GPU_ADAPTIVE","0");
+            _putenv_s("WIMLIB_GPU_CPU_ADAPTIVE","0");
+        }
+        if(gpu76){
+            _putenv_s("WIMLIB_GPU","1");
+            _putenv_s("WIMLIB_GPU_QUALITY","Short");
+            _putenv_s("WIMLIB_GPU_LAYOUT","Compact");
+            _putenv_s("WIMLIB_GPU_BACKEND","OpenCL");
+        }
+        if(adapt76){
+            _putenv_s("WIMLIB_GPU_ADAPTIVE","1");
+            _putenv_s("WIMLIB_GPU_CPU_ADAPTIVE","1");
+            _putenv_s("WIMLIB_GPU_EXPLORE","1");
+        }
+        if(res76){
+            _putenv_s("WIMLIB_GPU_RESIDENT","1");
+            _putenv_s("WIMLIB_GPU_CROSSCHECK",check76?"1":"0");
+        }
+    }
+#endif
 	/* Handle common options.  May exit early (for --help or --version).  */
 	do_common_options(&argc, argv, cmd);
 
