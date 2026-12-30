@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.6-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.7-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -58,8 +58,11 @@ param(
     [switch]$LiveMetrics,
     [switch]$CpuOnly,
     [switch]$ResidentVerify,
+    [switch]$AutoVerify,
+    [ValidateSet(256,512,1024)][int]$ResidentLimitKiB=256,
+    [ValidateRange(10,90)][int]$VerifyDutyPercent=80,
     [switch]$CrossCheck,
-    [ValidateRange(1,4)][int]$IntegrityThreads=1,
+    [ValidateRange(1,4)][int]$IntegrityThreads=4,
     [switch]$VerifyOnly,
     [switch]$PackOffsets,
     [switch]$PruneRuns,
@@ -80,11 +83,12 @@ param(
     [switch]$KeepOutputs
 )
 $ErrorActionPreference='Stop'
-if($CrossCheck){$ResidentVerify=$true}
+if($AutoVerify -and ($CrossCheck -or $ResidentVerify)){throw 'Choose automatic selection or forced resident verification.'}
+if($CrossCheck -or $AutoVerify){$ResidentVerify=$true}
 if($CpuOnly -and ($ResidentVerify -or $V6Exe -or $AutoTune -or $GpuParse -or $GpuRank)){throw 'Conflicting CPU-only settings.'}
 if($ResidentVerify -and $Backend -ne 'OpenCL'){throw 'Resident verification requires OpenCL.'}
 function Read-VerificationStats([string]$text,[bool]$requested){
-    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L}
+    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L;Choice='CPU';ProbeCount=0;ProbeCpuMs=0;ProbeGpuMs=0;ConcurrentCpuMiB=0;GpuDecodeMs=0;GpuHashMs=0;GpuTransferMs=0;MissingEvents=0;ResidentLimitKiB=$ResidentLimitKiB;VerifyDutyCap=$VerifyDutyPercent}
     $table=[regex]::Match($text,'\[integrity\] check tableNs=(\d+)')
     if($table.Success){$stats.TableCheckMs=[math]::Round([long]$table.Groups[1].Value/1e6,3)}
     if($requested){
@@ -107,6 +111,23 @@ function Read-VerificationStats([string]$text,[bool]$requested){
             $stats.ResidentDownloadBytes=[long]$traffic.Groups[2].Value
             $stats.RetryChunks=[long]$traffic.Groups[3].Value
         }
+        $decision=[regex]::Match($text,'\[resident-choice\] mode=(\w+) samples=(\d+) cpuNs=(\d+) gpuNs=(\d+) concurrentBytes=(\d+)')
+        if($decision.Success){
+            $stats.Choice=$decision.Groups[1].Value
+            $stats.ProbeCount=[int]$decision.Groups[2].Value
+            $stats.ProbeCpuMs=[math]::Round([double]$decision.Groups[3].Value/1e6,3)
+            $stats.ProbeGpuMs=[math]::Round([double]$decision.Groups[4].Value/1e6,3)
+            $stats.ConcurrentCpuMiB=[math]::Round([double]$decision.Groups[5].Value/1MB,2)
+            if($AutoVerify -and $stats.Choice -eq 'cpu'){$stats.ResidentStatus='Auto CPU'}
+        }
+        $stages=[regex]::Match($text,'\[resident-profile\] gpuDecodeNs=(\d+) gpuHashNs=(\d+) gpuTransferNs=(\d+) missing=(\d+)')
+        if($stages.Success){
+            $stats.GpuDecodeMs=[math]::Round([double]$stages.Groups[1].Value/1e6,3)
+            $stats.GpuHashMs=[math]::Round([double]$stages.Groups[2].Value/1e6,3)
+            $stats.GpuTransferMs=[math]::Round([double]$stages.Groups[3].Value/1e6,3)
+            $stats.MissingEvents=[long]$stages.Groups[4].Value
+        }
+        Write-Host "Choice $($stats.Choice) | GPU ms decode $($stats.GpuDecodeMs) hash $($stats.GpuHashMs) transfer $($stats.GpuTransferMs) | concurrent CPU $($stats.ConcurrentCpuMiB) MiB"
         if($stats.ResidentStatus -in 'CPU fallback','Device error'){
             Write-Warning 'Incomplete or missing resident verification. Check the verify stderr log.'
             if($CrossCheck){throw 'Cross-check requires successful GPU coverage.'}
@@ -122,7 +143,7 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.6 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.7 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
@@ -189,6 +210,12 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
         $envs['WIMLIB_GPU_INTEGRITY_THREADS']="$IntegrityThreads"
         if($ResidentVerify -and $checking -and ($VerifyOnly -or ($Label -like 'GPU-*-verify' -and $Label -notlike 'GPU-V6-*'))){
             $envs['WIMLIB_GPU_RESIDENT']='1'
+            $envs['WIMLIB_GPU_VERIFY_CHOOSE']="$([int][bool]$AutoVerify)"
+            $envs['WIMLIB_GPU_RESIDENT_KIB']="$ResidentLimitKiB"
+            $envs['WIMLIB_GPU_VERIFY_DUTY']="$VerifyDutyPercent"
+            foreach($k in 'MAX_GPU','MAX_RAM','MAX_VRAM','GPU_SAMPLES','RAM_SAMPLES','VRAM_SAMPLES'){
+                $envs["WIMLIB_GPU_$k"]=[string]$policy.Vars[$k]
+            }
             $envs['WIMLIB_GPU_CROSSCHECK']="$([int][bool]$CrossCheck)"
         }
         if($CpuOnly -and $policy.Enabled -and $phase -eq 3){
@@ -235,7 +262,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
     $envs['WIMLIB_GPU_SLOTS']="$Buffers"
     $monitor=$null
     try {
-        if($Telemetry -and $smi -and $Label -like '*-export'){
+        if($Telemetry -and $smi -and ($checking -or $Label -like '*-export')){
             $monitor=Start-Process -WindowStyle Hidden -FilePath $smi -PassThru -ArgumentList @(
                 '--query-gpu=timestamp,index,name,utilization.gpu,memory.used,power.draw',
                 '--format=csv,nounits','-lms','500'
@@ -268,7 +295,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             if($snapshots.Count){
                 $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
                 if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
-            }else{Write-Warning "No native observations for $Label. Check the V7.6 build."}
+            }else{Write-Warning "No native observations for $Label. Check the V7.7 build."}
             if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
         }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}

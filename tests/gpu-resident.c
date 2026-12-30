@@ -76,6 +76,17 @@ int main(void)
         assert(!BCryptHash(alg,NULL,0,b->input,i,md,20));
         assert(!resident_run(g,b) && b->ok[0] && !memcmp(md,b->hashes[0],20));
     }
+    /* Exercise the optional 1 MiB stream boundary with 32 raw chunks. */
+    b->bytes=b->output=b->ranges[0][1]=RES_LIMIT;
+    b->chunks=32;
+    for(unsigned i=0;i<32;i++){
+        b->desc[i][0]=b->desc[i][2]=i*32768;
+        b->desc[i][1]=b->desc[i][3]=32768;
+    }
+    assert(!BCryptHash(alg,NULL,0,b->input,RES_LIMIT,md,20));
+    assert(!resident_run(g,b) && !memcmp(md,b->hashes[0],20));
+    b->ranges[0][1]++;
+    assert(resident_run(g,b)!=0);
     BCryptCloseAlgorithmProvider(alg,0);
     resident_close(g);free(b);
     puts("Resident decoder and independent Windows digest comparisons passed.");

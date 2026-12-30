@@ -32,7 +32,7 @@ try {
     & $bash --login -c $command
     if ($LASTEXITCODE -ne 0) { throw "Build or preflight failed (exit $LASTEXITCODE). If MSYS2 updated core packages, reopen PowerShell and repeat setup." }
     if ($CheckOnly) { return }
-    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v7.6-windows-x86_64-bin'
+    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v7.7-windows-x86_64-bin'
     $exe=Join-Path $outDir 'wimlib-imagex.exe'
     if (!(Test-Path -LiteralPath $exe) -or !(Get-ChildItem -LiteralPath $outDir -Filter 'libwim*.dll' -File)) {
         throw 'Executable or DLL missing from build output.'

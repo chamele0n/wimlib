@@ -5,7 +5,11 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
     if($Adaptive -and !$Bound.ContainsKey('Profile')){$mode='Balanced'}
     if($Adaptive -and $mode -eq 'Manual'){throw 'Choose -Adaptive or -Profile Manual.'}
     $enabled=$mode -ne 'Manual'
-    if(!$enabled -and ($Bound.Keys -match '^(MaxThreads|MinThreads|Max(Cpu|Gpu|Ram|Vram)Percent|.*HighSamples|TuneSeconds|MonitorInterval|SteadyInterval|MemoryCooldownSec|MaxWorkerStep|RampPercent|DisableNvml|EmergencySamples|RecoverySamples|RecoveryCooldownSec|MinGainPercent|Reserve(Ram|Vram)GB)$')){
+    $controls=@($Bound.Keys)
+    if($Bound['ResidentVerify'] -or $Bound['AutoVerify'] -or $Bound['CrossCheck'] -or $Bound['AdaptiveVerify']){
+        $controls=@($controls -notmatch '^(Max(Cpu|Gpu|Ram|Vram)Percent|HighSamples|(Gpu|Ram|Vram)HighSamples)$')
+    }
+    if(!$enabled -and ($controls -match '^(MaxThreads|MinThreads|Max(Cpu|Gpu|Ram|Vram)Percent|.*HighSamples|TuneSeconds|MonitorInterval|SteadyInterval|MemoryCooldownSec|MaxWorkerStep|RampPercent|DisableNvml|EmergencySamples|RecoverySamples|RecoveryCooldownSec|MinGainPercent|Reserve(Ram|Vram)GB)$')){
         throw 'Resource controls require -Adaptive or a non-manual profile.'
     }
     $caps=switch($mode){
@@ -46,7 +50,7 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
         try {
             $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
                 Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
-            $key="V7.6|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
+            $key="V7.7|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
         } catch {Write-Verbose "Profile cache disabled. $($_.Exception.Message)"}
     }
     [pscustomobject]@{Enabled=$enabled;Profile=$mode;Ceiling=$threads;Vars=$vars;CacheKey=$key;Quality=$q;Layout=$fmt}
@@ -88,6 +92,7 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
         if(!$r.Pipeline){$r.Pipeline=$sequence}
         [pscustomobject]$r
     })
+    if(!$rows.Count -and $Label -like 'CPU-*'){Write-Warning "No CPU adaptive samples for $Label. Check version and duration.";return}
     if(!$rows.Count){Write-Warning "No adaptive samples for $Label. Check version, GPU availability and duration.";return}
     # The last pipeline may be a small single-thread metadata job.
     $groups=@($rows | Group-Object Pipeline | Sort-Object {($_.Group | ForEach-Object {[double]$_.MiBps} | Measure-Object -Sum).Sum} -Descending)
@@ -109,7 +114,7 @@ function Save-WimSamples([string]$Text,[string]$Root,[string]$Label,$Cache,[bool
     $pipelines | Export-Csv -NoTypeInformation -Encoding UTF8 -Append -LiteralPath "$Root\Adaptive-Pipelines.csv"
     $p=@($pipelines)[0]
     Write-Host ("Adaptive {0} | main {1}/{2} samples | {3:N1} MiB/s mean | GPU {4} ({5}) | final workers {6}, lanes {7}, decode {8}, batch {9}" -f $Label,$main.Count,$rows.Count,$p.MeanMiBps,$p.GPU,$p.Sources,$p.Workers,$p.Lanes,$p.Decode,$p.Batch)
-    if(!$p.GpuSamples){Write-Warning 'No valid GPU reading. Inspect [adaptive] counter and nvml lines in the export log.'}
+    if(!$p.GpuSamples -and $Label -notlike 'CPU-*'){Write-Warning 'No valid GPU reading. Inspect [adaptive] counter and nvml lines in the export log.'}
     if(!$Cache -or !$Verified){return}
     $valid=@($main | Where-Object {
         [double]$_.externalCpu -lt 10 -and [double]$_.MiBps -gt 0 -and $_.action -in 'stable','hold','accepted' -and

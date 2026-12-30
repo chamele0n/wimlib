@@ -6,6 +6,27 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## V7.7 — Experimental Windows preview
+
+- Overlap one OpenCL verification batch with independent CPU streams.
+  Adapt CPU group size to measured times and keep file access and progress
+  on the caller. Preserve full CPU cross-checks and fail on digest mismatch.
+- Add -AutoVerify and --gpu-verify-auto for matched CPU/GPU timing and
+  automatic CPU selection. Keep GPU verification opt-in.
+- Pace GPU verification independently of compression and CPU tuning.
+  Sample PDH and memory pressure between batches. Require consecutive
+  high readings before throttling and apply a bounded recovery ramp.
+- Add seven-bit Huffman prefix tables and smaller private symbol arrays.
+  Allow opt-in 512 KiB and 1 MiB streams with the same batch memory budget.
+- Add OpenCL event timings, selection diagnostics, NVIDIA verification
+  sampling, and a separate wimlib GPU Verification PerfMon category.
+  Run WimPerfMon.ps1 -Install again to publish counters.
+- Default Test-RealWim.ps1 to four integrity workers and correct warnings
+  for CPU-only adaptive runs. Keep native library defaults unchanged.
+- Local checks include an Intel OpenCL smoke test, Windows digest
+  comparisons, synthetic scheduler and pressure tests, and mocked
+  PowerShell routing. Full MSYS2 build and real RTX WIM timings pending.
+
 ## V7.6 — Experimental Windows preview
 
 - Add an opt-in OpenCL verification pass for whole non-solid 32 KiB LZX

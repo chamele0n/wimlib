@@ -3,8 +3,12 @@
 #ifdef _WIN32
 #define RES_COUNT 512u
 #define RES_BYTES (16u*1024u*1024u)
-#define RES_LIMIT (256u*1024u)
+#define RES_LIMIT (1024u*1024u)
 struct resident76;
+unsigned long long wgpu_now(void);
+unsigned resident_limit(void);
+unsigned resident_capacity(struct resident76 *);
+void resident_pace(struct resident76 *);
 struct resident_batch {
     unsigned chunks,streams,bytes,output;
     unsigned desc[RES_COUNT][4], ranges[RES_COUNT][2];

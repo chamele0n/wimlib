@@ -17,12 +17,12 @@ $dir=Join-Path $PSScriptRoot 'cuda-build'
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $body | Set-Content "$dir\lzx_kernels.cuh" -Encoding Ascii
 if($GenerateOnly){return}
-$bin=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v7.6-windows-x86_64-bin'
+$bin=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v7.7-windows-x86_64-bin'
 if(!(Test-Path "$bin\wimlib-imagex.exe")){throw 'Run Build-Windows.ps1 first.'}
 $null=Get-Command nvcc.exe,cl.exe -ErrorAction Stop
 Push-Location $dir
 try{
-    & nvcc.exe --shared --cudart static -std=c++17 -O3 "-arch=sm_$Architecture" -I . "$PSScriptRoot\src\lzx_cuda.cu" -o "$dir\wim-gpu-v7.6.dll"
+    & nvcc.exe --shared --cudart static -std=c++17 -O3 "-arch=sm_$Architecture" -I . "$PSScriptRoot\src\lzx_cuda.cu" -o "$dir\wim-gpu-v7.7.dll"
     if($LASTEXITCODE){throw "nvcc failed with code $LASTEXITCODE"}
-    Copy-Item -LiteralPath "$dir\wim-gpu-v7.6.dll" -Destination $bin -Force
+    Copy-Item -LiteralPath "$dir\wim-gpu-v7.7.dll" -Destination $bin -Force
 } finally {Pop-Location}

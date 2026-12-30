@@ -14,7 +14,7 @@ static const char resident_source[] =
 "    s->bit+=n;\n"
 "    return (x<<shift)>>(32-n);\n"
 "}\n"
-"typedef struct { ushort count[17],symbol[496]; } tree76;\n"
+"typedef struct { ushort count[17]; __private ushort *symbol,*fast; } tree76;\n"
 "int build76(tree76 *h,uchar *lens,uint n) {\n"
 "    ushort next[17];\n"
 "    for(uint j=0;j<=16;j++)h->count[j]=0;\n"
@@ -28,9 +28,22 @@ static const char resident_source[] =
 "    }\n"
 "    if(space && sum)return 0;\n"
 "    for(uint j=0;j<n;j++)if(lens[j])h->symbol[next[lens[j]]++]=j;\n"
+"    if(h->fast){\n"
+"        uint p=0,b=0;\n"
+"        for(uint j=1;j<=7;j++)for(uint i=0;i<h->count[j];i++){\n"
+"            ushort code=(j<<9)|h->symbol[b++];\n"
+"            for(uint r=0;r<(128u>>j);r++)h->fast[p++]=code;\n"
+"        }\n"
+"        while(p<128)h->fast[p++]=0;\n"
+"    }\n"
 "    return 1;\n"
 "}\n"
 "uint sym76(bits76 *s,tree76 *h){\n"
+"    if(h->fast && s->bit+7<=s->end){\n"
+"        uint v=h->fast[take76(s,7)];\n"
+"        s->bit-=7;\n"
+"        if(v){s->bit+=v>>9;return v&511;}\n"
+"    }\n"
 "    uint first=0,base=0,x=0;\n"
 "    for(uint j=1;j<=16;j++){\n"
 "        x=2*x+take76(s,1);\n"
@@ -62,6 +75,9 @@ static const char resident_source[] =
 "    bits76 s={p,(n&~1u)*8,0,0};\n"
 "    uchar m[496]={0},l[249]={0},a[8];\n"
 "    tree76 mainTree,lenTree,aligned;\n"
+"    ushort symbols[765],prefix[256];\n"
+"    mainTree.symbol=symbols;lenTree.symbol=symbols+496;aligned.symbol=symbols+745;\n"
+"    mainTree.fast=prefix;lenTree.fast=prefix+128;aligned.fast=0;\n"
 "    uint recent[3]={1,1,1},i=0;\n"
 "    while(i<len){\n"
 "        uint type=take76(&s,3);\n"
@@ -147,6 +163,9 @@ static const char resident_source[] =
 struct resident76 {
     struct runtime *r;
     cl_command_queue queue;
+    struct verify_meter *meter;
+    unsigned duty;
+    unsigned long long next,decode_ns,hash_ns,copy_ns,missing;
     cl_kernel decode, digest;
     cl_mem src, dst, desc, ranges, hashes, ok;
     unsigned long long uploaded, downloaded, processed, batches, skipped;
@@ -155,6 +174,10 @@ struct resident76 {
 void resident_close(struct resident76 *g)
 {
     if(!g)return;
+    verify_meter_close(g->meter);
+    LIVE_SET(LV_DUTY,0);
+    fwprintf(stderr,L"[resident-profile] gpuDecodeNs=%llu gpuHashNs=%llu gpuTransferNs=%llu missing=%llu\n",
+        g->decode_ns,g->hash_ns,g->copy_ns,g->missing);
     struct runtime *r=g->r;
     fwprintf(stderr,L"[resident] batches=%llu decoded=%llu uploaded=%llu downloaded=%llu retried=%llu\n",
         g->batches,g->processed,g->uploaded,g->downloaded,g->skipped);
@@ -179,7 +202,7 @@ struct resident76 *resident_open(void)
     cl_int err=0;
     if(!r || r->max_alloc<RES_BYTES || r->total<4*RES_BYTES)goto fail;
 #define OPEN76(field,call) do {g->field=(call);if(cl_failed(0,#field,err)||!g->field)goto fail;}while(0)
-    OPEN76(queue,r->clCreateCommandQueue(r->ctx,r->device,0,&err));
+    OPEN76(queue,r->clCreateCommandQueue(r->ctx,r->device,CL_QUEUE_PROFILING_ENABLE,&err));
     OPEN76(decode,r->clCreateKernel(r->prog,"decode76",&err));
     OPEN76(digest,r->clCreateKernel(r->prog,"digest76",&err));
 #define BUF76(field,size) OPEN76(field,r->clCreateBuffer(r->ctx,CL_MEM_READ_WRITE,size,NULL,&err))
@@ -188,6 +211,11 @@ struct resident76 *resident_open(void)
     BUF76(ok,RES_COUNT);BUF76(hashes,20*RES_COUNT);
 #undef BUF76
 #undef OPEN76
+    struct gpu_search hint={0};
+    hint.rt=r;
+    live_adapter(&hint);
+    g->meter=verify_meter_open(&hint);
+    if(!g->meter)goto fail;
     return g;
 fail:
     fwprintf(stderr,L"[resident] initialization failed, CPU verification\n");
@@ -195,6 +223,22 @@ fail:
     return NULL;
 }
 
+unsigned resident_limit(void)
+{
+    const char *s=getenv("WIMLIB_GPU_RESIDENT_KIB");
+    return s && !strcmp(s,"1024")?RES_LIMIT:s && !strcmp(s,"512")?524288u:262144u;
+}
+unsigned resident_capacity(struct resident76 *g)
+{
+    g->duty=verify_meter_duty(g->meter);
+    LIVE_SET(LV_DUTY,g->duty);
+    return g->duty<30?128:g->duty<50?256:RES_COUNT;
+}
+void resident_pace(struct resident76 *g)
+{
+    unsigned long long now=wgpu_now();
+    if(g->next>now)Sleep((DWORD)((g->next-now+999999)/1000000));
+}
 /* A single in-order queue links expansion to hashing. Decoded bytes never
  * leave the device. Blocking transfers also bound host pointer lifetimes. */
 int resident_run(struct resident76 *g,struct resident_batch *b)
@@ -211,24 +255,45 @@ int resident_run(struct resident76 *g,struct resident_batch *b)
     if(b->desc[n-1][2]+b->desc[n-1][3]!=b->output)return -1;
     for(unsigned i=0;i<m;i++)if(b->ranges[i][0]>b->output ||
         b->ranges[i][1]>b->output-b->ranges[i][0] || b->ranges[i][1]>RES_LIMIT)return -1;
-#define RUN76(expr) do{if(cl_failed(0,#expr,(expr)))return -1;}while(0)
+    cl_event events[7]={0};
+    unsigned ev=0;
+    int status=-1;
+    unsigned long long start=wgpu_now();
+    LIVE_SET(LV_VQUEUE,1);
+#define RUN76(expr) do{if(cl_failed(0,#expr,(expr)))goto done77;}while(0)
 #define ARG76(kernel,i,field) RUN76(r->clSetKernelArg(g->kernel,i,sizeof(cl_mem),&g->field))
     ARG76(decode,0,src);ARG76(decode,1,desc);ARG76(decode,2,dst);ARG76(decode,3,ok);
     ARG76(digest,0,dst);ARG76(digest,1,ranges);ARG76(digest,2,hashes);
-#define PUT76(field,size,ptr) RUN76(r->clEnqueueWriteBuffer(g->queue,g->field,CL_TRUE,0,size,ptr,0,NULL,NULL))
+#define PUT76(field,size,ptr) RUN76(r->clEnqueueWriteBuffer(g->queue,g->field,CL_TRUE,0,size,ptr,0,NULL,&events[ev++]))
     PUT76(src,b->bytes,b->input);PUT76(desc,16*n,b->desc);PUT76(ranges,8*m,b->ranges);
     g->uploaded+=b->bytes+16*n+8*m;
-    RUN76(r->clEnqueueNDRangeKernel(g->queue,g->decode,1,NULL,&n,NULL,0,NULL,NULL));
-    RUN76(r->clEnqueueNDRangeKernel(g->queue,g->digest,1,NULL,&m,NULL,0,NULL,NULL));
-    RUN76(r->clEnqueueReadBuffer(g->queue,g->ok,CL_TRUE,0,n,b->ok,0,NULL,NULL));
-    RUN76(r->clEnqueueReadBuffer(g->queue,g->hashes,CL_TRUE,0,20*m,b->hashes,0,NULL,NULL));
+    RUN76(r->clEnqueueNDRangeKernel(g->queue,g->decode,1,NULL,&n,NULL,0,NULL,&events[ev++]));
+    RUN76(r->clEnqueueNDRangeKernel(g->queue,g->digest,1,NULL,&m,NULL,0,NULL,&events[ev++]));
+    RUN76(r->clEnqueueReadBuffer(g->queue,g->ok,CL_TRUE,0,n,b->ok,0,NULL,&events[ev++]));
+    RUN76(r->clEnqueueReadBuffer(g->queue,g->hashes,CL_TRUE,0,20*m,b->hashes,0,NULL,&events[ev++]));
     g->downloaded+=20*m+n;g->batches++;
     for(unsigned i=0;i<n;i++){
         if(b->ok[i])g->processed+=b->desc[i][3];
         else g->skipped++;
     }
+    status=0;
+done77:
+    LIVE_SET(LV_VQUEUE,0);
+    unsigned long long end=wgpu_now();
+    if(g->duty)g->next=end+(end-start)*(100-g->duty)/g->duty;
+    for(unsigned i=0;i<ev;i++)if(events[i]){
+        cl_ulong a,btime;
+        if(!status && !r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_START,sizeof(a),&a,NULL) &&
+           !r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_END,sizeof(btime),&btime,NULL) && btime>=a){
+            cl_ulong ns=btime-a;
+            if(i==3){g->decode_ns+=ns;LIVE_ADD(LV_VDEC,ns);}
+            else if(i==4){g->hash_ns+=ns;LIVE_ADD(LV_VHASH,ns);}
+            else{g->copy_ns+=ns;LIVE_ADD(LV_VCOPY,ns);}
+        }else g->missing++;
+        r->clReleaseEvent(events[i]);
+    }
 #undef PUT76
 #undef ARG76
 #undef RUN76
-    return 0;
+    return status;
 }

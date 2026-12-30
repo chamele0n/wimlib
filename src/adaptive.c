@@ -712,6 +712,93 @@ static ULONGLONG process_ticks(void)
     FILETIME c,e,k,u;
     return GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u)?ticks(k)+ticks(u):0;
 }
+/* Owned by the verification dispatcher, independent of live publication
+ * and the CPU decoder controller. Missing counters cannot drive a ramp. */
+struct verify_meter {
+    struct sensors s;
+    ULONGLONG last;
+    unsigned duty,cap,hot[3],limit[3],samples[3],healthy;
+};
+struct verify_meter *verify_meter_open(struct gpu_search *gpu)
+{
+    struct verify_meter *m=calloc(1,sizeof(*m));
+    if(!m)return NULL;
+    struct sensors *s=&m->s;
+    struct tuning hint={0};
+    hint.identified=wgpu_adapter(gpu,&hint.luid,hint.name,sizeof(hint.name));
+    identify(&hint,s);
+    m->limit[0]=SET(MAX_GPU,90,10,100);
+    m->limit[1]=SET(MAX_RAM,75,10,100);
+    m->limit[2]=SET(MAX_VRAM,85,10,100);
+    m->samples[0]=SET(GPU_SAMPLES,3,2,60);
+    m->samples[1]=SET(RAM_SAMPLES,3,2,60);
+    m->samples[2]=SET(VRAM_SAMPLES,3,2,60);
+    m->cap=SET(VERIFY_DUTY,80,10,90);
+    if(m->cap>m->limit[0])m->cap=m->limit[0];
+    m->duty=m->cap<60?m->cap:60;
+    if(!PdhOpenQueryW(NULL,0,&s->query)){
+        int keys[]={GPU,DEDICATED};
+        for(unsigned j=0;j<2;j++){
+            int i=keys[j];
+            if(PdhAddCounterW(s->query,paths[i],0,&s->counters[i]) &&
+               PdhAddEnglishCounterW(s->query,paths[i],0,&s->counters[i]))
+                s->counters[i]=NULL;
+        }
+        PdhCollectQueryData(s->query);
+    }
+    m->last=GetTickCount64();
+    return m;
+}
+static void verify_adjust(struct verify_meter *m,double load[3])
+{
+    int down=0,healthy=load[0]>=0 && load[1]>=0;
+    for(unsigned i=0;i<3;i++){
+        m->hot[i]=load[i]>=m->limit[i]?m->hot[i]+1:0;
+        if(load[i]>=m->limit[i]-5)healthy=0;
+        if(m->hot[i]>=m->samples[i])down=1;
+    }
+    m->healthy=healthy?m->healthy+1:0;
+    if(down){
+        m->duty=m->duty>20?m->duty-10:10;
+        memset(m->hot,0,sizeof(m->hot));
+    }else if(m->healthy>=2){
+        m->duty=m->duty+5<m->cap?m->duty+5:m->cap;
+        m->healthy=0;
+    }
+}
+unsigned verify_meter_duty(struct verify_meter *m)
+{
+    if(!m)return 40;
+    ULONGLONG now=GetTickCount64();
+    if(now-m->last<1000)return m->duty;
+    m->last=now;
+    struct sensors *s=&m->s;
+    MEMORYSTATUSEX mem={0};mem.dwLength=sizeof(mem);
+    int ok=s->query && !PdhCollectQueryData(s->query);
+    double used=ok?metric(s,DEDICATED,0):-1;
+    double load[]={ok?metric(s,GPU,0):-1,GlobalMemoryStatusEx(&mem)?(double)mem.dwMemoryLoad:-1,
+        used>=0 && s->dedicated_mib>=512?share(used,s->dedicated_mib):-1};
+    if(s->adapter){
+        DXGI_QUERY_VIDEO_MEMORY_INFO info;
+        if(SUCCEEDED(s->adapter->lpVtbl->QueryVideoMemoryInfo(s->adapter,0,
+           DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)) && info.Budget){
+            double pct=share((double)info.CurrentUsage,(double)info.Budget);
+            if(pct>load[2])load[2]=pct;
+        }
+    }
+    verify_adjust(m,load);
+    fwprintf(stderr,L"[resident-control] gpu=%.1f ram=%.1f vram=%.1f duty=%u\n",
+        load[0],load[1],load[2],m->duty);
+    return m->duty;
+}
+void verify_meter_close(struct verify_meter *m)
+{
+    if(!m)return;
+    if(m->s.query)PdhCloseQuery(m->s.query);
+    if(m->s.adapter)m->s.adapter->lpVtbl->Release(m->s.adapter);
+    free(m->s.items);free(m);
+}
+
 static DWORD WINAPI live_main(void *unused)
 {
     (void)unused;
@@ -776,7 +863,7 @@ static DWORD WINAPI live_main(void *unused)
             }
         }
         double proc=cpu0 && cpu1>=cpu0?share(cpu1-cpu0,dt*1e7*cores):-1;
-        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld resultDepth=%lld resultFree=%lld resultUsed=%lld bufferWaitMs=%.2f inFlight=%lld batchesSec=%.2f latencyUs=%.2f jobsSec=%.2f decoderActive=%lld decoderUse=%.2f verifyQueue=%lld externalCpu=%.2f controller=%lld gainPct=%lld\n",
+        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld resultDepth=%lld resultFree=%lld resultUsed=%lld bufferWaitMs=%.2f inFlight=%lld batchesSec=%.2f latencyUs=%.2f jobsSec=%.2f decoderActive=%lld decoderUse=%.2f verifyQueue=%lld externalCpu=%.2f controller=%lld gainPct=%lld gpuDecodeMs=%.3f gpuHashMs=%.3f gpuTransferMs=%.3f concurrentCPU=%.2f residentQueue=%lld duty=%lld\n",
             now,stop,cpu,gpu,ram,pressure,
             priv,proc,read<0?-1:read/1048576,write<0?-1:write/1048576,
             v[LV_TARGET],v[LV_WORKERS],v[LV_ACTIVE],v[LV_LANES],v[LV_BATCH],v[LV_DEC],
@@ -793,7 +880,9 @@ static DWORD WINAPI live_main(void *unused)
             v[LV_OCCUPIED],d[LV_HELD]/1e6,v[LV_FLIGHT],d[LV_BATCHES]/dt,
             d[LV_JOBS]>0?d[LV_LATENCY]/(1000.0*d[LV_JOBS]):0,d[LV_JOBS]/dt,
             v[LV_DEC_ACTIVE],share(d[LV_DEC_NS],ns*v[LV_DEC]),v[LV_VERIFY_Q],
-            cpu<0 || proc<0?-1:cpu>proc?cpu-proc:0,v[LV_STATE],v[LV_GAIN]);
+            cpu<0 || proc<0?-1:cpu>proc?cpu-proc:0,v[LV_STATE],v[LV_GAIN],
+            d[LV_VDEC]/1e6,d[LV_VHASH]/1e6,d[LV_VCOPY]/1e6,d[LV_VCPU]/scale,
+            v[LV_VQUEUE],v[LV_DUTY]);
         fflush(stderr);
         last=now;cpu0=cpu1;
         if(stop)break;

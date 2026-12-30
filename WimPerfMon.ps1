@@ -42,6 +42,15 @@ $script:WimCounters=[ordered]@{
     MiBps='Completed MiB per second'
 }
 $script:PipelineCategory='wimlib GPU Pipeline'
+$script:VerifyCategory='wimlib GPU Verification'
+$script:VerifyCounters=[ordered]@{
+    gpuDecodeMs='GPU decode ms per sample'
+    gpuHashMs='GPU hash ms per sample'
+    gpuTransferMs='GPU transfer ms per sample'
+    concurrentCPU='Concurrent CPU MiB per second'
+    residentQueue='GPU verification batches in flight'
+    duty='GPU verification duty target percent'
+}
 $script:PipelineCounters=[ordered]@{
     resultDepth='Result depth per lane'
     resultFree='Free result slots'
@@ -60,9 +69,9 @@ $script:PipelineCounters=[ordered]@{
 }
 if($Install -and $Uninstall){throw 'Select one operation.'}
 if($Install -or $Uninstall){
-    foreach($category in $script:WimCategory,$script:PipelineCategory){
+    foreach($category in $script:WimCategory,$script:PipelineCategory,$script:VerifyCategory){
     $description="$category live metrics schema 1"
-    $fields=if($category -eq $script:WimCategory){$script:WimCounters}else{$script:PipelineCounters}
+    $fields=if($category -eq $script:WimCategory){$script:WimCounters}elseif($category -eq $script:PipelineCategory){$script:PipelineCounters}else{$script:VerifyCounters}
     $exists=[Diagnostics.PerformanceCounterCategory]::Exists($category)
     if($exists){
         $cat=[Diagnostics.PerformanceCounterCategory]::new($category)
@@ -86,7 +95,10 @@ function Initialize-WimPublisher {
     if(![Diagnostics.PerformanceCounterCategory]::Exists($script:PipelineCategory)){
         throw 'Run .\WimPerfMon.ps1 -Install once elevated to add wimlib GPU Pipeline.'
     }
-    if('WimSession75' -as [type]){return}
+    if(![Diagnostics.PerformanceCounterCategory]::Exists($script:VerifyCategory)){
+        throw 'Run .\WimPerfMon.ps1 -Install once elevated to add wimlib GPU Verification.'
+    }
+    if('WimSession77' -as [type]){return}
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
@@ -94,21 +106,21 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
-public sealed class WimSession75 : IDisposable {
+public sealed class WimSession77 : IDisposable {
     readonly PerformanceCounter[] counters;
     readonly string[] keys;
-    readonly int boundary;
+    readonly int boundary,third;
     readonly object gate=new object();
     bool closed;
     public volatile int Samples;
     public volatile string Error;
-    public WimSession75(string category,string pipeline,int split,string instance,string[] fields,string[] names) {
-        boundary=split;
+    public WimSession77(string category,string pipeline,string verification,int split,int next,string instance,string[] fields,string[] names) {
+        boundary=split;third=next;
         keys=fields;
         counters=new PerformanceCounter[keys.Length];
         try {
             for(int i=0;i<keys.Length;i++){
-                counters[i]=new PerformanceCounter(i<boundary?category:pipeline,names[i],instance,false);
+                counters[i]=new PerformanceCounter(i<boundary?category:i<third?pipeline:verification,names[i],instance,false);
                 counters[i].RawValue=0;
             }
         } catch { Dispose(); throw; }
@@ -155,6 +167,9 @@ public sealed class WimSession75 : IDisposable {
             if(counters.Length>0 && counters[0]!=null){
                 try{counters[0].RemoveInstance();}catch(Exception e){Error=e.Message;}
             }
+            if(counters[third]!=null){
+                try{counters[third].RemoveInstance();}catch(Exception e){Error=e.Message;}
+            }
             if(counters[boundary]!=null){
                 try{counters[boundary].RemoveInstance();}catch(Exception e){Error=e.Message;}
             }
@@ -166,8 +181,8 @@ public sealed class WimSession75 : IDisposable {
 }
 function New-WimPublisher([string]$Instance){
     Initialize-WimPublisher
-    $all=$script:WimCounters+$script:PipelineCounters
-    $session=[WimSession75]::new($script:WimCategory,$script:PipelineCategory,$script:WimCounters.Count,$Instance,[string[]]@($all.Keys),[string[]]@($all.Values))
+    $all=$script:WimCounters+$script:PipelineCounters+$script:VerifyCounters
+    $session=[WimSession77]::new($script:WimCategory,$script:PipelineCategory,$script:VerifyCategory,$script:WimCounters.Count,($script:WimCounters.Count+$script:PipelineCounters.Count),$Instance,[string[]]@($all.Keys),[string[]]@($all.Values))
     try{
         $path="\$script:WimCategory($Instance)\Worker target"
         Write-Host "PerfMon $path"
