@@ -217,6 +217,22 @@ static const char kernel_src[] =
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        if(!lengths[lane]) distance=0;\n"
 "    }\n"
+"    // Compact output does not need the tile hit count or rank.\n"
+"    if(flags & 8u) {\n"
+"        __global ushort *plane=(__global ushort *)out;\n"
+"        if(flags & 64u) {\n"
+"            // Each group of sixteen offsets fits in fifteen words.\n"
+"            lengths[lane]=distance;\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"            uint k=lane&15u;\n"
+"            if(k<15u) plane[b*30720u+(i>>4)*15u+k]=(ushort)(distance|(((lengths[lane|15u]>>k)&1u)<<15));\n"
+"        } else {\n"
+"            plane+=b*((flags & 4u)?65536u:32768u);\n"
+"            plane[i]=(ushort)distance;\n"
+"            if(flags & 4u) plane[32768u+i]=(ushort)(distance && nearest<distance ? nearest : 0u);\n"
+"        }\n"
+"        return;\n"
+"    }\n"
 "    // Reserve one contiguous range per nonempty group in a short list.\n"
 "    __local uint first;\n"
 "    uint rank=distance ? atomic_inc((volatile __local uint *)&hits) : 0;\n"
@@ -231,13 +247,6 @@ static const char kernel_src[] =
 "            tile[2+rank*3]=(uchar)distance;\n"
 "            tile[3+rank*3]=(uchar)(distance>>8);\n"
 "        }\n"
-"        return;\n"
-"    }\n"
-"    if(flags & 8u) {\n"
-"        // Return only offsets. CPU recovers exact lengths while validating.\n"
-"        __global ushort *plane=(__global ushort *)out+b*((flags & 4u)?65536u:32768u);\n"
-"        plane[i]=(ushort)distance;\n"
-"        if(flags & 4u) plane[32768u+i]=(ushort)(distance && nearest<distance ? nearest : 0u);\n"
 "        return;\n"
 "    }\n"
 "    if(sparse) {\n"
@@ -444,6 +453,7 @@ static int finish_sparse(struct gpu_search *g,struct slot *s)
             if(cl_failed(g->worker,"clEnqueueReadBuffer.overflow",g->rt->clEnqueueReadBuffer(
                     s->queue,s->out,CL_FALSE,off,bytes,s->matches+off,0,NULL,NULL))) return 0;
             g->downloaded+=bytes;
+            LIVE_ADD(LV_DOWNLOAD,bytes);
             queued=1;
             b=end;
             continue;
@@ -543,7 +553,7 @@ static int open_cuda(struct gpu_search *g)
     if(!n || n>=1000) return 0;
     wchar_t *base=wcsrchr(path,L'\\');
     if(!base) return 0;
-    wcscpy(base+1,L"wim-gpu-v7.3.dll");
+    wcscpy(base+1,L"wim-gpu-v7.4.dll");
     g->plugin=LoadLibraryExW(path,NULL,0x900);
     if(!g->plugin) return 0;
     int (*init)(void **,const char *,unsigned,unsigned,unsigned char **,unsigned char **);
@@ -648,6 +658,13 @@ static struct gpu_search *create_gpu(unsigned depth,unsigned *id,int lane)
     } else if(!g->sparse && layout && !strcmp(layout,"Compact")){
         g->options |= 8u;
         g->stride=g->quality==2 ? 4*CAP : 2*CAP;
+        const char *api=getenv("WIMLIB_GPU_BACKEND");
+        if(g->quality==1 && flag("WIMLIB_GPU_PACK15") && (!api || _stricmp(api,"CUDA"))){
+            g->options|=64u;
+            g->stride=CAP*15/8;
+            g->expanded=malloc(2*CAP);
+            if(!g->expanded) goto fail;
+        }
     }
     if(creating_consumer){
         g->consumer=1;
@@ -814,6 +831,8 @@ void wgpu_submit(struct gpu_search *g, unsigned id, unsigned char *const *inputs
         slot->pending=1;
         g->uploaded+=(cl_ulong)count*STRIDE;
         g->downloaded+=transfer;
+        LIVE_ADD(LV_UPLOAD,(cl_ulong)count*STRIDE);
+        LIVE_ADD(LV_DOWNLOAD,transfer);
         ++g->batches;
         return;
     }
@@ -838,6 +857,8 @@ void wgpu_submit(struct gpu_search *g, unsigned id, unsigned char *const *inputs
     }
     g->uploaded+=(cl_ulong)count*STRIDE;
     g->downloaded+=transfer;
+    LIVE_ADD(LV_UPLOAD,(cl_ulong)count*STRIDE);
+    LIVE_ADD(LV_DOWNLOAD,transfer);
     ++g->batches;
 }
 
@@ -863,6 +884,7 @@ static int check_chain(struct gpu_search *g,struct slot *slot,unsigned index)
             slot->queue,slot->links,CL_TRUE,(size_t)index*CAP*sizeof(cl_ushort),
             n*sizeof(cl_ushort),actual,0,NULL,NULL))) return 0;
     g->downloaded+=n*sizeof(cl_ushort);
+    LIVE_ADD(LV_DOWNLOAD,n*sizeof(cl_ushort));
     for(unsigned i=0;i<n;i++){
         unsigned want=0;
         if(i+2<n){
@@ -961,6 +983,21 @@ const unsigned char *wgpu_find(struct gpu_search *g,const unsigned char *s,
         g->tile_now=saved>>31;
         if(pos+2-g->tile_now>2*slot->count) goto fail;
         result=slot->matches+pos*CAP;
+    }
+    if(g->options&64u){
+        for(unsigned base=0;base<CAP;base+=16){
+            unsigned tail=0;
+            for(unsigned k=0;k<15;k++){
+                unsigned short value;
+                memcpy(&value,result+base*15/8+2*k,2);
+                tail|=(value>>15)<<k;
+                value&=0x7fff;
+                memcpy(g->expanded+2*(base+k),&value,2);
+            }
+            unsigned short last=(unsigned short)tail;
+            memcpy(g->expanded+2*(base+15),&last,2);
+        }
+        result=g->expanded;
     }
     if(wgpu_packed(g)==16){
         unsigned width=g->width?g->width:128;

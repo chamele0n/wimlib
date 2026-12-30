@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #pragma once
+#include "live.h"
 struct tuning;
 enum tune_metric { FEED_IDLE, PARSER_IDLE, ORDER_WAIT, TRANSFER, DECODE_TIME, TUNE_COUNT };
 struct gpu_search;

@@ -21,6 +21,8 @@
  * along with this file; if not, see https://www.gnu.org/licenses/.
  */
 
+#include "live.h"
+#include "lzx_gpu.h"
 #ifdef HAVE_CONFIG_H
 #  include "config.h"
 #endif
@@ -50,7 +52,8 @@ serial_chunk_compressor_destroy(struct chunk_compressor *_ctx)
 	if (ctx == NULL)
 		return;
 
-	wimlib_free_compressor(ctx->compressor);
+	LIVE_SET(LV_WORKERS,0);LIVE_SET(LV_TARGET,0);
+    wimlib_free_compressor(ctx->compressor);
 	FREE(ctx->udata);
 	FREE(ctx->cdata);
 	FREE(ctx);
@@ -76,9 +79,14 @@ serial_chunk_compressor_signal_chunk_filled(struct chunk_compressor *_ctx, u32 u
 	wimlib_assert(usize <= ctx->base.out_chunk_size);
 
 	ctx->usize = usize;
+    LIVE_SET(LV_WORKERS,1);LIVE_SET(LV_TARGET,1);LIVE_ADD(LV_ACTIVE,1);
+    unsigned long long tick=LIVE_ENABLED?wgpu_now():0;
 	csize = wimlib_compress(ctx->udata, usize, ctx->cdata, usize - 1,
 				ctx->compressor);
-	if (csize) {
+	LIVE_ADD(LV_BUSY,wgpu_now()-tick);
+    (void)tick;
+    LIVE_ADD(LV_ACTIVE,-1);
+    if (csize) {
 		ctx->result_data = ctx->cdata;
 		ctx->result_size = csize;
 	} else {
@@ -100,6 +108,7 @@ serial_chunk_compressor_get_compression_result(struct chunk_compressor *_ctx,
 	*cdata_ret = ctx->result_data;
 	*csize_ret = ctx->result_size;
 	*usize_ret = ctx->usize;
+    LIVE_ADD(LV_DONE,ctx->usize);
 
 	ctx->result_data = NULL;
 	return true;

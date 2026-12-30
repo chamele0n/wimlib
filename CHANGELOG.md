@@ -6,6 +6,37 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## V7.4 — Experimental Windows preview
+
+- Fix Show-WimPerfMon.ps1 scaling on Windows PowerShell 5.1 using the
+  native ICounterItem interface. Check the applied scale and keep the
+  graph open if scaling fails. Tested all three views with built-in
+  Windows counters. Target-machine wimlib counter display remains to test.
+- Keep a single PerfMon instance across benchmark phases and iterations.
+  The stable category "wimlib GPU" contains 37 counters and needs a one-time
+  installation. V7.3 can coexist. Test-WimPerfMon.ps1 probes write and
+  readback, and Show-WimPerfMon.ps1 provides three System Monitor views.
+- Sample CPU, GPU, memory, process and disk activity independently of the
+  adaptive controller during V7.4 source checks, CPU and GPU exports,
+  verification and info. Use -LiveMetrics for Live.csv alone or
+  -PublishCounters to publish as well. Count compression, decompression,
+  verification, worker activity, transfers, queues and waits. Distinguish
+  eligible CPU fallback from CPU-only chunks and GPU-assisted work.
+- Restore verified worker and batch history in proportion to idle headroom,
+  reuse measured CPU cost per worker and delay repeat probes after a full
+  restore. Preserve sustained pressure checks. Version the cache separately.
+- Skip unnecessary OpenCL Compact ranking. Optional -PackOffsets packs
+  Short Compact results into 15 bits per offset. Add -PrefetchParser and
+  -PrioritizeOutput, plus -PruneRuns in the real-image harness.
+- Add -VerifyOnly, -DecodeBatch and -VerifyBatch. Parallel LZX groups can
+  use 8 to 64 full chunks while retaining ordered consumption, serial tails
+  and all existing verification checks. Report stream verification timings.
+- Local checks include Windows policy, scheduler and decoder harnesses,
+  Windows PowerShell 5.1 mock launches and a two-chunk Intel Iris Xe OpenCL
+  comparison (identical offsets, 131072 vs 122880 download bytes). Full
+  CLANG64 build, installed counter readback, GUI and real WIM performance
+  on the target RTX system remain to be validated.
+
 ## V7.3 — Experimental Windows preview
 
 - Start cold GPU dispatch at 64 chunks within the configured work and

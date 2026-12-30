@@ -179,6 +179,7 @@
 #  include "config.h"
 #endif
 
+#include <stdlib.h>
 #include "wimlib/compress_common.h"
 #include "wimlib/compressor_ops.h"
 #include "wimlib/error.h"
@@ -364,12 +365,14 @@ struct lzx_output_bitstream;
 
 /* The main LZX compressor structure */
 #include "lzx_gpu.h"
+#include "live.h"
 #if defined(__SSE2__) && defined(_WIN32)
 #include <emmintrin.h>
 #endif
 struct lzx_compressor {
     struct gpu_search *gpu;
     unsigned gpu_id;
+    int assisted, prefetch_matches;
     struct wgpu_metrics metrics;
     int vector_parse;
     int fast_enabled, fast_parse;
@@ -1655,7 +1658,11 @@ lzx_find_min_cost_path(struct lzx_compressor * const restrict c,
 		 * heuristic.
 		 */
 
-		num_matches = cache_ptr->length;
+#if defined(__SSE2__) && defined(_WIN32)
+        if(c->prefetch_matches && cache_ptr < &c->match_cache[CACHE_LENGTH-32])
+            _mm_prefetch((const char *)(cache_ptr+32),_MM_HINT_T0);
+#endif
+        num_matches = cache_ptr->length;
 		cache_ptr++;
 
 		if (num_matches) {
@@ -2197,6 +2204,7 @@ lzx_optimize_and_flush_block(struct lzx_compressor * const restrict c,
 	if (c->metrics.enabled) {
         unsigned long long now = wgpu_now();
         c->metrics.parse += now-start;
+        LIVE_ADD(LV_PARSE,now-start);
         start = now;
     }
     lzx_flush_block(c, os, block_begin, block_size, seq_idx);
@@ -2234,6 +2242,7 @@ lzx_compress_near_optimal(struct lzx_compressor * restrict c,
 	if (c->gpu_id && in_nbytes >= 4096 && in_nbytes <= 32768)
         c->gpu_eligible++;
     const unsigned char *gpu_matches = wgpu_find(c->gpu, in_begin, in_nbytes, c->max_search_depth);
+    c->assisted=gpu_matches!=NULL;
     int quality=gpu_matches ? wgpu_quality(c->gpu) : 0;
     const int packed=gpu_matches ? wgpu_packed(c->gpu) : 0;
     unsigned covered_until=0;
@@ -2997,6 +3006,11 @@ lzx_create_compressor(size_t max_bufsize, unsigned compression_level,
     c->metrics.vector=wgpu_vector();
     c->vector_parse=0;
     c->fast_enabled=wgpu_fast();
+    c->prefetch_matches=0;
+#ifdef _WIN32
+    const char *hint=getenv("WIMLIB_GPU_PREFETCH");
+    c->prefetch_matches=hint && !strcmp(hint,"1");
+#endif
     c->fast_parse=0;
     c->gpu_eligible = 0;
 
@@ -3094,6 +3108,7 @@ lzx_compress(const void *restrict in, size_t in_nbytes,
     }
 
 retry_prepared_chunk:
+    c->assisted=0;
     /* Initially, the previous Huffman codeword lengths are all zeroes. */
 	c->codes_index = 0;
 	memset(&c->codes[1].lens, 0, sizeof(struct lzx_lens));
@@ -3113,6 +3128,11 @@ retry_prepared_chunk:
 
 	/* Flush the output bitstream. */
 	result = lzx_flush_output(&os);
+    LIVE_ADD(LV_CHUNKS,1);
+    LIVE_ADD(LV_BYTES,in_nbytes);
+    if(c->assisted) LIVE_ADD(LV_ASSIST,1);
+    else if(c->gpu_id && in_nbytes>=4096 && in_nbytes<=32768)
+        LIVE_ADD(LV_FALLBACK,1);
 
 	/* If the data did not compress to less than its original size and we
 	 * preprocessed the original buffer, then postprocess it to restore it

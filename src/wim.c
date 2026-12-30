@@ -19,6 +19,7 @@
  * along with this file; if not, see https://www.gnu.org/licenses/.
  */
 
+#include "live.h"
 #ifdef HAVE_CONFIG_H
 #  include "config.h"
 #endif
@@ -988,6 +989,7 @@ wimlib_global_init(int init_flags)
 	init_cpu_features();
 #ifdef _WIN32
 	ret = win32_global_init(init_flags);
+	if (!ret) live_start();
 	if (ret)
 		goto out_unlock;
 #endif
@@ -1017,6 +1019,7 @@ wimlib_global_cleanup(void)
 		goto out_unlock;
 
 #ifdef _WIN32
+	live_stop();
 	win32_global_cleanup();
 #endif
 

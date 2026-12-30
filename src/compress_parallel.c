@@ -40,6 +40,7 @@
 
 #include "adaptive.h"
 struct message_queue {
+    bool ordered, output;
     struct tuning *tuner;
     unsigned limit;
 	struct list_head list;
@@ -83,6 +84,7 @@ struct message {
     struct lane *owner;
     unsigned start;
     bool accelerated;
+    u64 sequence;
     size_t num_filled_chunks;
 	size_t num_alloc_chunks;
 	struct list_head list;
@@ -102,6 +104,7 @@ struct parallel_chunk_compressor {
     unsigned started_lanes, batch, pending_chunks;
     struct message *head, *tail;
     bool profile;
+    u64 sequence;
     unsigned long long output_wait, reordered, starved, started;
     struct message_queue chunks_to_compress_queue;
 	struct message_queue compressed_chunks_queue;
@@ -155,7 +158,15 @@ static void
 message_queue_put(struct message_queue *q, struct message *msg)
 {
 	mutex_lock(&q->lock);
-	list_add_tail(&msg->list, &q->list);
+	/* A late older batch can bypass later ready jobs. Never block on
+     * an unfinished batch or change the producer's write order. */
+    struct list_head *before=&q->list;
+    if(q->ordered){
+        while(before->prev!=&q->list &&
+              list_entry(before->prev,struct message,list)->sequence>msg->sequence)
+            before=before->prev;
+    }
+    list_add_tail(&msg->list,before);
     if(q->limit) condvar_broadcast(&q->msg_avail_cond);
     else condvar_signal(&q->msg_avail_cond);
 	mutex_unlock(&q->lock);
@@ -183,8 +194,10 @@ message_queue_get(struct message_queue *q,unsigned rank,struct lane *lane)
         (void)lane;
 #endif
         struct tuning *meter=q->tuner;
+        if(!q->output) LIVE_WAIT(lane?FEED_IDLE:PARSER_IDLE,rank,1);
         tune_wait(meter,lane?FEED_IDLE:PARSER_IDLE,rank,1);
         condvar_wait(&q->msg_avail_cond, &q->lock);
+        if(!q->output) LIVE_WAIT(lane?FEED_IDLE:PARSER_IDLE,rank,0);
         tune_wait(meter,lane?FEED_IDLE:PARSER_IDLE,rank,0);
         (void)meter;
     }
@@ -310,6 +323,7 @@ static void *dispatch_proc(void *arg)
         u64 t=lane->profile ? wgpu_now() : 0;
         struct message *first=message_queue_get(q,lane->rank,lane);
         if(!first) break;
+        LIVE_ADD(LV_GPUQ,-1);
         if(lane->suspended){
             lane->gpu=wgpu_lane();
             lane->suspended=0;
@@ -329,7 +343,10 @@ static void *dispatch_proc(void *arg)
         }
         u64 prev_transfer=lane->tuner?wgpu_transfer_ns(lane->gpu):0;
         wgpu_submit(lane->gpu,0,inputs,sizes,count,lzx_preprocess);
+        u64 wait_start=lane->profile?wgpu_now():0;
         bool ready=wgpu_ready(lane->gpu);
+        if(lane->profile) LIVE_ADD(LV_WAIT,wgpu_now()-wait_start);
+        (void)wait_start;
         if(lane->tuner) tune_record(lane->tuner,TRANSFER,wgpu_transfer_ns(lane->gpu)-prev_transfer);
         mutex_lock(&q->lock);
         lane->pending=refs;
@@ -338,6 +355,7 @@ static void *dispatch_proc(void *arg)
             struct message *next=m->batch_next;
             m->owner=lane;
             m->accelerated=ready;
+            LIVE_ADD(LV_CPUQ,1);
             message_queue_put(lane->ready,m);
             m=next;
         }
@@ -347,7 +365,11 @@ static void *dispatch_proc(void *arg)
             condvar_wait(&q->space_avail_cond,&q->lock);
         bool stop=q->terminating;
         mutex_unlock(&q->lock);
-        if(lane->profile) lane->held+=wgpu_now()-t;
+        if(lane->profile){
+            u64 elapsed=wgpu_now()-t;
+            lane->held+=elapsed;
+            LIVE_ADD(LV_HELD,elapsed);
+        }
         if(stop) break;
     }
     return NULL;
@@ -369,8 +391,15 @@ compressor_thread_proc(void *arg)
             params->idle+=now-t;
             t=now;
         }
+        LIVE_ADD(LV_CPUQ,-1);
+        LIVE_ADD(LV_ACTIVE,1);
         compress_chunks(msg, params->compressor);
-        if(params->profile) params->busy+=wgpu_now()-t;
+        LIVE_ADD(LV_ACTIVE,-1);
+        if(params->profile){
+            u64 elapsed=wgpu_now()-t;
+            params->busy+=elapsed;
+            LIVE_ADD(LV_BUSY,elapsed);
+        }
         params->jobs++;
         if(msg->owner){
             struct message_queue *q=msg->owner->incoming;
@@ -405,6 +434,10 @@ parallel_chunk_compressor_destroy(struct chunk_compressor *_ctx)
 	}
 
     tune_stop(ctx->tuner);
+    if(ctx->num_started_threads){
+        LIVE_SET(LV_WORKERS,0);LIVE_SET(LV_TARGET,0);LIVE_SET(LV_BATCH,0);
+        LIVE_SET(LV_LANES,0);LIVE_SET(LV_CPUQ,0);LIVE_SET(LV_GPUQ,0);
+    }
 	if(ctx->profile && ctx->started){
         unsigned long long idle=0,busy=0,jobs=0,held=0,feed=0;
         for(i=0;i<ctx->num_started_threads;i++){
@@ -440,6 +473,7 @@ parallel_chunk_compressor_destroy(struct chunk_compressor *_ctx)
 static void flush_batch(struct parallel_chunk_compressor *ctx)
 {
     if(!ctx->head) return;
+    LIVE_ADD(LV_GPUQ,1);
     message_queue_put(&ctx->gpu_queue,ctx->head);
     ctx->head=ctx->tail=NULL;
     ctx->pending_chunks=0;
@@ -451,6 +485,7 @@ submit_compression_msg(struct parallel_chunk_compressor *ctx)
 	struct message *msg = ctx->next_submit_msg;
 
 	msg->complete = false;
+    msg->sequence=++ctx->sequence;
 	list_add_tail(&msg->submission_list, &ctx->submitted_msgs);
 	if(ctx->batch){
         if(ctx->pending_chunks+msg->num_filled_chunks>ctx->batch) flush_batch(ctx);
@@ -460,7 +495,10 @@ submit_compression_msg(struct parallel_chunk_compressor *ctx)
         ctx->tail=msg;
         ctx->pending_chunks+=(unsigned)msg->num_filled_chunks;
         if(ctx->pending_chunks==ctx->batch) flush_batch(ctx);
-    } else message_queue_put(&ctx->chunks_to_compress_queue, msg);
+    } else {
+        LIVE_ADD(LV_CPUQ,1);
+        message_queue_put(&ctx->chunks_to_compress_queue, msg);
+    }
 	ctx->next_submit_msg = NULL;
 }
 
@@ -485,6 +523,7 @@ static void apply_control(struct parallel_chunk_compressor *ctx)
         unsigned batch=max(s->batch,ctx->work);
         if(ctx->pending_chunks>=batch) flush_batch(ctx);
         ctx->batch=batch;
+        LIVE_SET(LV_BATCH,batch);LIVE_SET(LV_TARGET,s->workers);LIVE_SET(LV_LANES,s->lanes);
     }
     /* Only the producer touches these lists. Keep the descriptor array
      * stable and never reclaim submitted, borrowed or in-flight buffers. */
@@ -601,6 +640,7 @@ parallel_chunk_compressor_get_compression_result(struct chunk_compressor *_ctx,
 		*csize_ret = msg->uncompressed_chunk_sizes[ctx->next_chunk_idx];
 	}
 	*usize_ret = msg->uncompressed_chunk_sizes[ctx->next_chunk_idx];
+    LIVE_ADD(LV_DONE,*usize_ret);
     if(ctx->tuner) tune_complete(ctx->tuner,*usize_ret);
 
 	if (++ctx->next_chunk_idx == msg->num_filled_chunks) {
@@ -713,6 +753,9 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
     ctx->batch=gpu_batch;
     ctx->profile=wgpu_metrics_enabled();
     if(gpu_batch){
+#ifdef _WIN32
+        ctx->chunks_to_compress_queue.ordered=setting("WIMLIB_GPU_ORDERED",0,1);
+#endif
         ret=message_queue_init(&ctx->gpu_queue);
         if(ret) goto err;
     }
@@ -721,6 +764,7 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
 	if (ret)
 		goto err;
 
+	ctx->compressed_chunks_queue.output=true;
 	ret = message_queue_init(&ctx->compressed_chunks_queue);
 	if (ret)
 		goto err;
@@ -812,6 +856,9 @@ new_parallel_chunk_compressor(int out_ctype, u32 out_chunk_size,
     INIT_LIST_HEAD(&ctx->retired);
     ctx->live=ctx->num_messages;
     ctx->work=chunks_per_msg;
+    LIVE_SET(LV_WORKERS,ctx->num_started_threads);LIVE_SET(LV_TARGET,ctx->num_started_threads);
+    LIVE_SET(LV_LANES,ctx->started_lanes);LIVE_SET(LV_BATCH,ctx->batch);
+    if(ctx->started_lanes) live_adapter(ctx->lanes[0].gpu);
 #ifdef _WIN32
     if(ctx->started_lanes)
         ctx->tuner=tune_start(ctx->num_started_threads,ctx->started_lanes,

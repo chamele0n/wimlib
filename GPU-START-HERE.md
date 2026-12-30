@@ -1,4 +1,4 @@
-# V7.3 Windows x64 GPU experiments
+# V7.4 Windows x64 GPU experiments
 
 Use a fresh folder without spaces. Keep each executable with its own DLLs.
 These examples use Windows PowerShell 5.1 and the MSYS2 CLANG64 setup from
@@ -8,7 +8,7 @@ the benchmark scripts. All experimental modes produce normal LZX streams.
 
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v7.3"
+    Set-Location "$HOME\Desktop\wimlib-v7.4"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -94,7 +94,7 @@ other processes. Use the same background load for comparisons.
   use $case.Iterations = 3 and omit -NoProfileCache. Check warmRequest
   and previous in the first main sample. A requested cached count may
   be reduced or skipped under load. History is versioned independently
-  of V7.2. It retains up to eight verified worker and batch pairs and
+  of V7.3. It retains up to eight verified worker and batch pairs and
   excludes provisional, changing and settling samples.
 - -HighSamples 3 requires consecutive high samples on the same sensor.
   Override with -CpuHighSamples, -GpuHighSamples, -RamHighSamples or
@@ -115,8 +115,13 @@ other processes. Use the same background load for comparisons.
   written when events occur. Adaptive-Pipelines.csv summarizes each
   pipeline. The main pipeline has the largest sum of sampled throughput.
   Only its steady samples can seed the cache. Cached settings expire
-  after 30 days. Warm runs can start at 90% of the learned worker count
-  if baseline CPU and physical memory have headroom.
+  after 30 days. A warm start restores the verified worker and batch pair
+  and estimated CPU cost per worker. Baseline CPU below 10, 25, 40 or 60
+  percent permits 100, 90, 75 or 50 percent of the learned count,
+  respectively. At higher load or low memory it starts at the configured
+  minimum. The CPU limit can impose a stricter threshold. At full restore
+  the controller defers growth trials for the startup window. Pressure
+  checks continue every second.
 - Inspect gpuSource and memorySource. PDH matches the selected adapter
   and takes its busiest engine. Missing data is -1. On NVIDIA, two missed
   readings enable an optional NVML fallback from System32 when a unique
@@ -137,31 +142,125 @@ other processes. Use the same background load for comparisons.
 
 ## Optional live PerfMon counters
 
-This feature only affects adaptive GPU exports from Test-RealWim.ps1.
-The normal build, compression and built-in pressure monitoring need no
-registration. Use Windows PowerShell 5.1 for the optional publisher.
+Use 64-bit Windows PowerShell 5.1. Test-RealWim.ps1 accepts -LiveMetrics
+for CSV alone, or -PublishCounters for CSV and a persistent PerfMon
+instance. Both work with fixed CPU, fixed GPU, adaptive GPU and verification.
+The separate -Telemetry switch collects NVIDIA data during exports. Supply
+each switch only once, including any settings already in your splat.
 
-To create the machine-wide category once, run the following in elevated
-Windows PowerShell from the source folder.
+The new stable category is **wimlib GPU**. V7.3 registration can stay installed.
+Register the new schema once in elevated Windows PowerShell.
 
     .\WimPerfMon.ps1 -Install
 
-Start a new PowerShell session, recreate $case above, and run the benchmark
-with publishing enabled. If access is denied, use an elevated prompt.
+In a fresh PowerShell session test actual counter writes and both .NET
+and PDH readback for a synthetic stream. The probe needs no WIM or GPU.
 
-    .\Test-RealWim.ps1 @case -Adaptive -PublishCounters -Telemetry
+    .\Test-WimPerfMon.ps1 -Seconds 60
 
-In Performance Monitor add counters from wimlib GPU 7.3 for the export-PID
-instance while the export is active. Counters are rounded to integers.
-They include all pipeline samples, including brief secondary jobs. Use
-Adaptive-Pipelines.csv for the main summary and the telemetry CSV for
-unrounded values. A value of -1 means the sensor is unavailable.
-The child log continues to drain if writing counters fails.
+While the probe or benchmark runs, add its instance in perfmon.exe or
+open the preset in another Windows PowerShell window.
 
-To remove this version's category after closing active publishers, run
-the following in elevated Windows PowerShell.
+    .\Show-WimPerfMon.ps1 -View Overview
+    .\Show-WimPerfMon.ps1 -View Pipeline
+    .\Show-WimPerfMon.ps1 -View Throughput
+
+Use -Instance with the printed name if several are running. The optional
+viewer hosts Windows System Monitor (Sysmon.ocx) in an STA window. On
+restricted desktops, use perfmon.exe directly. Rates are in MiB/s.
+The preset scales transfers from the GPU and disk rates by 0.01 and
+other throughput by 0.1. The underlying counters report whole units.
+[System Monitor control](https://learn.microsoft.com/en-us/windows/win32/sysmon/using-system-monitor)
+and [scale factors](https://learn.microsoft.com/en-us/windows/win32/sysmon/counteritem-scalefactor)
+describe the Windows interfaces.
+
+Use the $case from the first example. These tests leave the source intact.
+
+    .\Test-RealWim.ps1 @case -PublishCounters
+    .\Test-RealWim.ps1 @case -Profile Balanced -MinThreads 12 -NoProfileCache -PublishCounters
+    $case.Iterations = 3
+    .\Test-RealWim.ps1 @case -Profile Balanced -MinThreads 12 -PublishCounters
+
+The script checks instance visibility before opening the WIM. One instance
+lasts until script exit. Current phase is 1 for source verification, 2 for
+info, 3 for CPU export, 4 for GPU-requested export and 5 for output
+verification. Stage counters reset at each child launch. Allow a second
+for the first sample. A brief info call may finish before PDH has a rate.
+Unavailable readings use -1. The separate V6 comparison executable cannot
+emit these samples. Look for "PerfMon receiving" and check Live.csv after
+each step. The final row per child (final=1) can cover a short interval.
+Exclude it from rate comparisons and use it for cumulative totals. The ms
+column is the Windows monotonic millisecond clock. Log files retain the
+native samples even if a counter write fails.
+
+- System CPU, RAM, disk read/write and the busiest GPU engine are system
+  measurements. Process CPU is normalized across logical processors.
+  Private memory is in MiB. During CPU work the sampler chooses the hardware
+  adapter with most dedicated memory. A GPU pipeline supplies the device
+  identity for subsequent samples. Check [live-device] in the corresponding
+  .err file. VRAM pressure uses the larger of dedicated usage and the
+  process DXGI budget percentage when available. UMA uses the budget.
+- CPU chunks completed counts LZX compression calls of at least 64 bytes,
+  including GPU-assisted work. CPU only includes eligible fallback plus
+  unassisted work. Fallback percentage uses eligible chunks. Counters
+  accumulate within a child, including secondary pipelines. Samples can
+  straddle an update. Check totals against the final worker log.
+- Active workers are executing a compression message. Allocated includes
+  parked workers. Utilization and worker idle divide busy time by allocated
+  capacity. Parser busy measures the LZX parsing interval. Parser idle
+  measures enabled workers waiting on the ready queue. CPU queue depth
+  counts ready messages and GPU queue depth counts pending dispatch batches.
+  Worker target, lanes, batch and decoder count describe pipeline settings.
+  Decoder threads reflects the latest decode call. Completed throughput
+  measures ordered output in uncompressed bytes. Compression throughput
+  measures LZX input. Decompression includes stored blocks in parallel groups.
+  Verification measures data delivered to stream verification.
+- CPU waiting for GPU measures time dispatchers spend waiting for result
+  readiness. GPU lanes waiting for CPU measures time a staging slot is held
+  by parsers. Dispatch idle measures queue starvation. These are host-side
+  wait fractions, not device utilization. Upload and download count submitted
+  transfer bytes. On integrated devices some transfers may share memory.
+  Timings and point-in-time gauges can fluctuate at transitions.
+- To remove only this schema, close publishers and run the following
+  from an elevated prompt.
 
     .\WimPerfMon.ps1 -Uninstall
+
+## V7.4 performance comparisons
+
+Start with validation and the fixed baseline. Change one setting at a time.
+No performance gain is assumed. Reuse the same WIM, keep telemetry settings
+constant, confirm GPU execution and verification, then repeat promising
+settings three times. Compare median export, verification, combined time,
+download GiB and output bytes. For pure timings repeat without monitoring.
+
+    .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -PackOffsets -FullValidation -CheckLinks -DiscardTestData
+    $case.Iterations = 1
+    .\Test-RealWim.ps1 @case -PublishCounters
+    .\Test-RealWim.ps1 @case -PublishCounters -PackOffsets
+    .\Test-RealWim.ps1 @case -PublishCounters -PrefetchParser
+    .\Test-RealWim.ps1 @case -PublishCounters -PrioritizeOutput
+    .\Test-RealWim.ps1 @case -PublishCounters -PruneRuns
+
+PackOffsets packs sixteen 15-bit offsets into fifteen 16-bit words on
+OpenCL Short Compact. This saves 6.25% on that plane and adds CPU unpacking.
+PrefetchParser requests data ahead of the current match-cache pointer.
+PrioritizeOutput lets older ready messages bypass later ones in the parser
+queue without changing output order. PruneRuns is an experimental heuristic
+for repeated anchors and can change size. Use it separately.
+
+Calibrate parallel decoding without exporting any images. The following
+commands verify the original WIM in full. Compare verification.csv times.
+VerifyBatch and DecodeBatch independently select 8, 16 (default), 32 or
+64 chunks. They require parallel decoding. Larger batches use more memory.
+The last partial chunk always follows the original path. VerifyReadMs,
+VerifyDecodeMs and VerifyHashMs in results.csv cover instrumented stream
+processing only. Stages can overlap.
+
+    foreach ($batch in 16,32,64) {
+        .\Test-RealWim.ps1 @case -VerifyOnly -VerifyBatch $batch -PublishCounters
+    }
+    .\Test-RealWim.ps1 @case -DecodeBatch 32 -VerifyBatch 32 -PublishCounters
 
 ## Devices and optional CUDA
 
@@ -249,7 +348,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.3-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.4-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 

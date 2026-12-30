@@ -45,6 +45,13 @@ int main(void)
     g.stride=CAP;
     g.expanded=malloc(CAP*2);
     assert(g.expanded);
+    g.options=72;g.stride=CAP*15/8;
+    /* Reconstruct the last offset using high bits in the first 15. */
+    out[7]=128;out[3]=128;out[6]=3;
+    wgpu_pick(&g,0,0);
+    const unsigned char *unpacked=wgpu_find(&g,src,n,4);
+    assert(unpacked && unpacked[6]==3 && unpacked[30]==10);
+    memset(out,0,CAP*4);g.stride=CAP;
     g.options=32;
     for(unsigned width=64;width<=256;width*=2){
         unsigned tag=n|(1u<<16)|(1u<<31);

@@ -93,9 +93,10 @@ struct decode_batch {
 	struct wimlib_decompressor *decoder[8];
 	unsigned count, capacity;
 	int error[8];
-	u32 offsets[17];
-	u8 compressed[16 * 32768];
-	u8 decoded[16 * 32768];
+	unsigned width, limit;
+    u32 offsets[65];
+    u8 *decoded;
+    u8 compressed[];
 };
 
 static void
@@ -103,7 +104,7 @@ decode_lane(void *arg, unsigned lane)
 {
 	struct decode_batch *b = arg;
 	b->error[lane] = 0;
-	for (unsigned i = lane; i < 16; i += b->count) {
+	for (unsigned i = lane; i < b->width; i += b->count) {
 		u32 len = b->offsets[i+1] - b->offsets[i];
 		const u8 *src = b->compressed + b->offsets[i];
 		u8 *dst = b->decoded + i * 32768;
@@ -125,8 +126,11 @@ decompress_chunk(const void *cbuf, u32 chunk_csize, u8 *ubuf, u32 chunk_usize,
     int res = wimlib_decompress(cbuf, chunk_csize, ubuf, chunk_usize,
 				    decompressor);
 	wgpu_io_stop(2,tick);
-    if (likely(res == 0))
-		return 0;
+    if (likely(res == 0)) {
+        LIVE_SET(LV_DEC,1);
+        LIVE_ADD(LV_DECODE,chunk_usize);
+        return 0;
+    }
 
 	if (recover_data) {
 		WARNING("Failed to decompress data!  Continuing anyway since data recovery mode is enabled.");
@@ -445,12 +449,17 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	if (ctype == WIMLIB_COMPRESSION_TYPE_LZX && chunk_size == 32768 &&
 	    !rdesc->is_pipable && !alt_chunk_table && !recover_data &&
 	    num_ranges == 1 && first_offset == 0 &&
-	    last_offset == rdesc->uncompressed_size - 1 && num_chunks > 16) {
+	    last_offset == rdesc->uncompressed_size - 1 && num_chunks > 8) {
 		const char *parallel = getenv("WIMLIB_GPU_PARALLEL_DECODE");
 		if (parallel && !strcmp(parallel, "1")) {
-			batch = MALLOC(sizeof(*batch));
+			const char *hint=getenv("WIMLIB_GPU_DECODE_BATCH");
+            unsigned width=hint?(unsigned)strtoul(hint,NULL,10):16;
+            if(width!=8 && width!=32 && width!=64)width=16;
+            batch = MALLOC(sizeof(*batch)+2*width*32768);
 			if (batch) {
-				batch->decoder[0] = decompressor;
+				batch->limit=width;
+                batch->decoded=batch->compressed+width*32768;
+                batch->decoder[0] = decompressor;
 				batch->capacity = tune_capacity();
 				for (unsigned k = 1; k < batch->capacity; k++) {
 					if (wimlib_create_decompressor(ctype, chunk_size,
@@ -469,10 +478,12 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	for (u64 i = read_start_chunk; i <= last_needed_chunk; i++) {
 #ifdef _WIN32
 		/* Leave at least the final (possibly partial) chunk to the
-		 * original loop. offsets[i+16] must be an actual table entry. */
-		if (batch && last_needed_chunk - i >= 16) {
+		 * original loop. offsets[i+width] must be an actual table entry. */
+		if (batch && last_needed_chunk - i >= 8) {
+            unsigned width=(unsigned)min((u64)batch->limit,last_needed_chunk-i);
+            batch->width=width;
 			batch->offsets[0] = 0;
-			for (unsigned k = 0; k < 16; k++) {
+			for (unsigned k = 0; k < width; k++) {
 				u64 len = chunk_offsets[i+k+1] - chunk_offsets[i+k];
 				if (!len || len > 32768) {
 					ret = WIMLIB_ERR_DECOMPRESSION;
@@ -480,7 +491,7 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 				}
 				batch->offsets[k+1] = batch->offsets[k] + len;
 			}
-			u32 bytes = batch->offsets[16];
+			u32 bytes = batch->offsets[width];
 			if (!wgpu_ahead(in_fd->fd, batch->compressed, bytes, cur_read_offset)) {
 				ret = full_pread(in_fd, batch->compressed, bytes, cur_read_offset);
 				if (ret)
@@ -489,7 +500,8 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 			unsigned long long tick = wgpu_io_start();
 			unsigned requested = tune_decoders();
 			batch->count = min(batch->capacity, requested);
-			wgpu_decode_n(decode_lane, batch, batch->count);
+			LIVE_SET(LV_DEC,batch->count);
+            wgpu_decode_n(decode_lane, batch, batch->count);
 			if (tick) tune_decode_time(wgpu_io_start() - tick);
 			wgpu_io_stop(2, tick);
 			for (unsigned k = 0; k < batch->count; k++) {
@@ -497,14 +509,15 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 				if (ret)
 					goto out_cleanup;
 			}
-			for (unsigned k = 0; k < 16; k++) {
+			for (unsigned k = 0; k < width; k++) {
 				ret = consume_chunk(cb, batch->decoded + k * 32768, 32768);
 				if (ret)
 					goto out_cleanup;
 			}
 			cur_read_offset += bytes;
-			cur_range_pos += 16 * 32768;
-			i += 15;
+			LIVE_ADD(LV_DECODE,width*32768);
+            cur_range_pos += width * 32768;
+            i += width-1;
 			continue;
 		}
 #endif

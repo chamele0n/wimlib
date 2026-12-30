@@ -46,6 +46,9 @@ param(
     [ValidateRange(1,256)][int]$WorkChunks=4,
     [ValidateRange(1,128)][int]$QueueDepth=8,
     [switch]$InMemory,
+    [switch]$PackOffsets,
+    [switch]$PrefetchParser,
+    [switch]$PrioritizeOutput,
     [switch]$PruneRuns,
     [switch]$GpuParse,
     [ValidateRange(1,100)][int]$Iterations=1,
@@ -74,11 +77,14 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.3 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.4 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
+if($PackOffsets -and ($Backend -ne 'OpenCL' -or $Quality -ne 'Short' -or $Layout -ne 'Compact' -or $Sparse)){
+    throw 'Use -PackOffsets with OpenCL, Short and Compact only.'
+}
 if (!$Exe) {
-    $found=@(Get-ChildItem "$PSScriptRoot\wimlib-1.14.5-gpu-v7.3-windows-x86_64-bin\wimlib-imagex.exe" -File)
+    $found=@(Get-ChildItem "$PSScriptRoot\wimlib-1.14.5-gpu-v7.4-windows-x86_64-bin\wimlib-imagex.exe" -File)
     if ($found.Count -ne 1) { throw 'Build first or pass -Exe with the path to your experimental wimlib-imagex.exe.' }
     $Exe=$found[0].FullName
 }
@@ -222,7 +228,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options) {
     $p.StartInfo.RedirectStandardError=$true
     $p.StartInfo.Arguments=$Options -join ' '
     if($kind -eq 'GPU-v7' -and $Options[0] -in 'gpu-memory','capture'){
-        $script:runCache=Set-WimPolicy $p.StartInfo.EnvironmentVariables $policy "sample-$Layout-$Quality-$BatchChunks-$Buffers-$QueueDepth-$WorkChunks-$InMemory" $count
+        $script:runCache=Set-WimPolicy $p.StartInfo.EnvironmentVariables $policy "sample-$Layout-$Quality-$BatchChunks-$Buffers-$QueueDepth-$WorkChunks-$InMemory-$PackOffsets-$PrefetchParser-$PrioritizeOutput-$PruneRuns" $count
     }
     try {
         if (!$p.Start()) {throw "Failed to start $Exe"}
@@ -333,7 +339,7 @@ if($Sparse -and $Quality -eq 'Paired'){Write-Warning 'Sparse uses Short mode.';$
 $Layout=@{Compact='Compact';Dense='Dense';Tile='Tile';Adaptive='Adaptive'}[$Layout]
 if($Layout -in 'Tile','Adaptive' -and ($Quality -ne 'Short' -or $Sparse)){throw 'Tile requires Short and is incompatible with Sparse.'}
 if($Sparse){$Layout='Dense'}
-$v7env=@{WIMLIB_GPU_LAYOUT=$Layout;WIMLIB_GPU_BACKEND=$Backend;WIMLIB_GPU_FAST="$([int]$FastParser.IsPresent)";WIMLIB_GPU_PARALLEL_DECODE='0';WIMLIB_GPU_QUALITY=$Quality;WIMLIB_GPU_SCALAR="$([int]$ScalarParser.IsPresent)";WIMLIB_GPU_READ_AHEAD='0';WIMLIB_GPU_WORK="$WorkChunks";WIMLIB_GPU_QUEUE="$QueueDepth";WIMLIB_GPU_PRUNE="$([int]$PruneRuns.IsPresent)";WIMLIB_GPU_PARSE="$([int]$GpuParse.IsPresent)"}
+$v7env=@{WIMLIB_GPU_PACK15="$([int]$PackOffsets.IsPresent)";WIMLIB_GPU_PREFETCH="$([int]$PrefetchParser.IsPresent)";WIMLIB_GPU_ORDERED="$([int]$PrioritizeOutput.IsPresent)";WIMLIB_GPU_LAYOUT=$Layout;WIMLIB_GPU_BACKEND=$Backend;WIMLIB_GPU_FAST="$([int]$FastParser.IsPresent)";WIMLIB_GPU_PARALLEL_DECODE='0';WIMLIB_GPU_QUALITY=$Quality;WIMLIB_GPU_SCALAR="$([int]$ScalarParser.IsPresent)";WIMLIB_GPU_READ_AHEAD='0';WIMLIB_GPU_WORK="$WorkChunks";WIMLIB_GPU_QUEUE="$QueueDepth";WIMLIB_GPU_PRUNE="$([int]$PruneRuns.IsPresent)";WIMLIB_GPU_PARSE="$([int]$GpuParse.IsPresent)"}
 $saved=@{}
 foreach($k in $v7env.Keys){$saved[$k]=[Environment]::GetEnvironmentVariable($k)}
 $oldSparse=$env:WIMLIB_GPU_SPARSE
@@ -440,6 +446,8 @@ try {
         }
         $row=[pscustomobject]@{
             Adaptive=($kind -eq 'GPU-v7' -and $policy.Enabled);ProfileName=$policy.Profile;TileSize=$TileSize
+            PackOffsets=($kind -eq 'GPU-v7' -and $PackOffsets);PrefetchParser=($kind -eq 'GPU-v7' -and $PrefetchParser)
+            PrioritizeOutput=($kind -eq 'GPU-v7' -and $PrioritizeOutput)
             Backend=$actualBackend;Layout=$(if($kind -eq 'GPU-v7'){$Layout});FastParser=$FastParser.IsPresent
             Quality=$(if($kind -eq 'GPU-v7'){$Quality});ScalarParser=$ScalarParser.IsPresent
             ShortHits=$t.shortHits;Alternatives=$t.alternatives

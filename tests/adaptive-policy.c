@@ -65,6 +65,10 @@ int main(void)
     CHECK(c.now.workers==4 && c.now.batch==64);
     l.warm=20;l.baseline=76;
     begin_control(&c,l);CHECK(c.now.workers==4);
+    l.baseline=5;l.warm_cost=320;begin_control(&c,l);CHECK(c.now.workers==20 && c.cost==3.2);
+    l.baseline=31;begin_control(&c,l);CHECK(c.now.workers==15);
+    l.baseline=44;begin_control(&c,l);CHECK(c.now.workers==10);
+    l.baseline=60;begin_control(&c,l);CHECK(c.now.workers==4);
     l.baseline=15;begin_control(&c,l);CHECK(c.now.workers==18);
     s.feed_idle=0;s.value[0]=88;s.value[1]=12;
     for(int i=0;i<3;i++) control_step(&c,&s);

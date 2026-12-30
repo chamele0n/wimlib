@@ -106,6 +106,7 @@ static volatile LONG sequence;
 void tune_wait(struct tuning *t,enum tune_metric kind,unsigned rank,int state)
 {
     if(t) meter_event(&t->meter[kind],rank,state);
+    if(live_enabled && kind==ORDER_WAIT && state>=0) live_wait(kind,rank,state);
 }
 void tune_record(struct tuning *t,enum tune_metric kind,unsigned long long ns)
 {
@@ -160,7 +161,7 @@ void tune_failed(struct tuning *t)
 }
 
 enum metric { CPU, READY, AVAILABLE, COMMIT, PAGEOUT, READS, GPU, DEDICATED,
-              SHARED, READ_LATENCY, WRITE_LATENCY, DISK_QUEUE, PRIVATE_BYTES, UTILITY, COUNT };
+              SHARED, READ_LATENCY, WRITE_LATENCY, DISK_QUEUE, PRIVATE_BYTES, UTILITY, DISK_IN, DISK_OUT, COUNT };
 static const wchar_t *paths[]={
     L"\\Processor(_Total)\\% Processor Time",
     L"\\System\\Processor Queue Length",
@@ -175,7 +176,9 @@ static const wchar_t *paths[]={
     L"\\PhysicalDisk(_Total)\\Avg. Disk sec/Write",
     L"\\PhysicalDisk(_Total)\\Current Disk Queue Length",
     NULL,
-    L"\\Processor Information(*)\\% Processor Utility"
+    L"\\Processor Information(*)\\% Processor Utility",
+    L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec",
+    L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec"
 };
 struct sensors {
     PDH_HQUERY query;
@@ -200,7 +203,12 @@ static void identify(struct tuning *t,struct sensors *s)
         char label[512]={0};
         if(SUCCEEDED(a->lpVtbl->GetDesc1(a,&desc)) && !(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){
             WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,label,sizeof(label),NULL,NULL);
-            if(t->identified ? !memcmp(&t->luid,&desc.AdapterLuid,sizeof(LUID)) :
+            if(!t->identified && !*t->name && t->pipeline==-1){
+                if(!chosen || match.DedicatedVideoMemory<desc.DedicatedVideoMemory){
+                    if(chosen) chosen->lpVtbl->Release(chosen);
+                    chosen=a;match=desc;count=1;continue;
+                }
+            }else if(t->identified ? !memcmp(&t->luid,&desc.AdapterLuid,sizeof(LUID)) :
                (*label && *t->name && (!_stricmp(label,t->name) ||
                  strstr(t->name,label) || strstr(label,t->name)))){
                 count++;
@@ -384,7 +392,7 @@ static DWORD WINAPI monitor(void *arg)
     if(open_status) fwprintf(stderr,L"[adaptive] open=0x%08lx\n",(unsigned long)open_status);
     if(!open_status){
         for(int i=0;i<COUNT;i++){
-            if(!paths[i]) continue;
+            if(!paths[i] || i>=DISK_IN) continue;
             /* Use native wildcard paths on English installations and
              * English-to-local translation when the path is localized. */
             PDH_STATUS status=PDH_CSTATUS_NO_COUNTER;
@@ -408,7 +416,7 @@ static DWORD WINAPI monitor(void *arg)
         int report=t->c.seconds==0 || t->c.seconds==2 || t->c.seconds%30==0;
         PDH_STATUS status=s.query?PdhCollectQueryData(s.query):PDH_INVALID_HANDLE;
         if(status && report) fwprintf(stderr,L"[adaptive] collect=0x%08lx\n",(unsigned long)status);
-        for(int i=0;i<COUNT;i++) x[i]=status?-1:metric(&s,i,report);
+        for(int i=0;i<COUNT;i++) x[i]=status || i>=DISK_IN?-1:metric(&s,i,report);
         const char *source=x[GPU]>=0?"PDH":"unknown";
         const char *mem_source=x[DEDICATED]>=0?"PDH":"unknown";
         if(x[GPU]<0 || x[DEDICATED]<0) pdh_misses++; else pdh_misses=0;
@@ -527,6 +535,7 @@ struct tuning *tune_start(unsigned workers,unsigned lanes,unsigned pool,unsigned
     l.reserve_ram=SET(RESERVE_RAM,0,0,1048576);
     l.reserve_vram=SET(RESERVE_VRAM,0,0,1048576);
     l.warm=SET(WARM,0,0,64);
+    l.warm_cost=SET(WARM_COST,0,0,10000);
     MEMORYSTATUSEX ms={0};
     ms.dwLength=sizeof(ms);
     if(!GlobalMemoryStatusEx(&ms) || (int)ms.dwMemoryLoad>=l.high[RAM_LOAD]-10 ||
@@ -557,4 +566,150 @@ void tune_stop(struct tuning *t)
     CloseHandle(t->thread);
     CloseHandle(t->stop);
     free(t);
+}
+
+/* Optional, process-wide imagex observation. No adaptive controller required.
+ * Only the observer owns this query. Workers never wait on PDH or on stderr. */
+int live_enabled;
+static volatile LONG64 totals[LV_TOTAL];
+static struct wait_meter live_meters[3];
+void live_wait(unsigned kind,unsigned rank,int state)
+{
+    if(kind<3) meter_event(&live_meters[kind],rank,state);
+}
+static HANDLE live_stop_event,live_thread;
+static SRWLOCK live_lock=SRWLOCK_INIT;
+static struct tuning device_hint;
+static LONG device_revision;
+void live_change(int key,long long value,int replace)
+{
+    if(replace && key==LV_TARGET) live_wait(PARSER_IDLE,(unsigned)value,-1);
+    if(replace && key==LV_LANES) live_wait(FEED_IDLE,(unsigned)value,-1);
+    if(replace) InterlockedExchange64(&totals[key],value);
+    else InterlockedAdd64(&totals[key],value);
+}
+void live_adapter(struct gpu_search *gpu)
+{
+    if(!live_enabled || !gpu) return;
+    AcquireSRWLockExclusive(&live_lock);
+    device_hint.name[0]=0;
+    device_hint.identified=wgpu_adapter(gpu,&device_hint.luid,device_hint.name,sizeof(device_hint.name));
+    ++device_revision;
+    ReleaseSRWLockExclusive(&live_lock);
+}
+static double share(double amount,double capacity)
+{
+    return capacity<=0 || amount<=0?0:amount>=capacity?100:100*amount/capacity;
+}
+static ULONGLONG process_ticks(void)
+{
+    FILETIME c,e,k,u;
+    return GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u)?ticks(k)+ticks(u):0;
+}
+static DWORD WINAPI live_main(void *unused)
+{
+    (void)unused;
+    struct sensors s={0};
+    LONG version=-1;
+    LONG64 prev[LV_TOTAL]={0};
+    ULONGLONG last=GetTickCount64(),cpu0=process_ticks();
+    SYSTEM_INFO system_info;
+    GetSystemInfo(&system_info);
+    unsigned cores=system_info.dwNumberOfProcessors;
+    if(!PdhOpenQueryW(NULL,0,&s.query)){
+        int wanted[]={CPU,GPU,DEDICATED,DISK_IN,DISK_OUT};
+        for(unsigned j=0;j<_countof(wanted);j++){
+            int i=wanted[j];
+            if(PdhAddCounterW(s.query,paths[i],0,&s.counters[i]) &&
+               PdhAddEnglishCounterW(s.query,paths[i],0,&s.counters[i]))
+                s.counters[i]=NULL;
+        }
+        PdhCollectQueryData(s.query);
+    }
+    for(;;){
+        struct tuning hint={0};
+        AcquireSRWLockShared(&live_lock);
+        LONG revision=device_revision;
+        hint.pipeline=-1;
+        hint.identified=device_hint.identified;
+        hint.luid=device_hint.luid;
+        memcpy(hint.name,device_hint.name,sizeof(hint.name));
+        ReleaseSRWLockShared(&live_lock);
+        if(version!=revision){
+            if(s.adapter) s.adapter->lpVtbl->Release(s.adapter);
+            s.adapter=NULL;s.token[0]=0;s.dedicated_mib=0;
+            identify(&hint,&s);
+            version=revision;
+            fwprintf(stderr,L"[live-device] adapter=%ls dedicatedMiB=%.0f\n",s.token,s.dedicated_mib);
+        }
+        int stop=WaitForSingleObject(live_stop_event,1000)!=WAIT_TIMEOUT;
+        ULONGLONG now=GetTickCount64(),cpu1=process_ticks();
+        double dt=now>last?(now-last)/1000.0:0.001;
+        LONG64 v[LV_TOTAL],d[LV_TOTAL];
+        for(int i=0;i<LV_TOTAL;i++){
+            v[i]=InterlockedCompareExchange64(&totals[i],0,0);
+            d[i]=v[i]-prev[i];prev[i]=v[i];
+        }
+        MEMORYSTATUSEX mem={0};mem.dwLength=sizeof(mem);
+        PROCESS_MEMORY_COUNTERS_EX pm={0};pm.cb=sizeof(pm);
+        double ram=GlobalMemoryStatusEx(&mem)?(double)mem.dwMemoryLoad:-1;
+        double priv=GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS *)&pm,sizeof(pm))?
+            pm.PrivateUsage/1048576.0:-1;
+        int ok=s.query && !PdhCollectQueryData(s.query);
+        double cpu=ok?metric(&s,CPU,0):-1,gpu=ok?metric(&s,GPU,0):-1;
+        double read=ok?metric(&s,DISK_IN,0):-1,write=ok?metric(&s,DISK_OUT,0):-1;
+        double used=ok?metric(&s,DEDICATED,0):-1;
+        double ns=dt*1e9, scale=dt*1048576, capacity=ns*v[LV_WORKERS];
+        double pressure=used>=0 && s.dedicated_mib>=512?share(used,s.dedicated_mib):-1;
+        if(s.adapter){
+            DXGI_QUERY_VIDEO_MEMORY_INFO info;
+            if(SUCCEEDED(s.adapter->lpVtbl->QueryVideoMemoryInfo(
+                s.adapter,0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)) && info.Budget){
+                double budget_pct=share((double)info.CurrentUsage,(double)info.Budget);
+                if(budget_pct>pressure)pressure=budget_pct;
+            }
+        }
+        double proc=cpu0 && cpu1>=cpu0?share(cpu1-cpu0,dt*1e7*cores):-1;
+        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld\n",
+            now,stop,cpu,gpu,ram,pressure,
+            priv,proc,read<0?-1:read/1048576,write<0?-1:write/1048576,
+            v[LV_TARGET],v[LV_WORKERS],v[LV_ACTIVE],v[LV_LANES],v[LV_BATCH],v[LV_DEC],
+            v[LV_CPUQ],v[LV_GPUQ],v[LV_CHUNKS],v[LV_ASSIST],v[LV_CHUNKS]-v[LV_ASSIST],
+            v[LV_FALLBACK],share(v[LV_FALLBACK],v[LV_ASSIST]+v[LV_FALLBACK]),
+            d[LV_CHUNKS]/dt,d[LV_BYTES]/scale,d[LV_DECODE]/scale,d[LV_VERIFY]/scale,
+            d[LV_UPLOAD]/scale,d[LV_DOWNLOAD]/scale,share(d[LV_BUSY],capacity),
+            capacity?100-share(d[LV_BUSY],capacity):0,share(d[LV_PARSE],capacity),
+            meter_sample(&live_meters[PARSER_IDLE]),meter_sample(&live_meters[FEED_IDLE]),
+            meter_sample(&live_meters[ORDER_WAIT]),
+            share(d[LV_WAIT],ns*v[LV_LANES]),share(d[LV_HELD],ns*v[LV_LANES]),
+            d[LV_DONE]/scale,v[LV_DECODE],v[LV_VERIFY],v[LV_DONE]);
+        fflush(stderr);
+        last=now;cpu0=cpu1;
+        if(stop)break;
+    }
+    if(s.query) PdhCloseQuery(s.query);
+    if(s.adapter)s.adapter->lpVtbl->Release(s.adapter);
+    free(s.items);
+    return 0;
+}
+void live_start(void)
+{
+    if(live_enabled || !SET(LIVE,0,0,1))return;
+    memset((void *)totals,0,sizeof(totals));
+    memset(&device_hint,0,sizeof(device_hint));
+    memset(live_meters,0,sizeof(live_meters));
+    live_wait(ORDER_WAIT,1,-1);
+    live_stop_event=CreateEventW(NULL,TRUE,FALSE,NULL);
+    if(!live_stop_event)return;
+    live_thread=CreateThread(NULL,0,live_main,NULL,0,NULL);
+    if(!live_thread){CloseHandle(live_stop_event);return;}
+    live_enabled=1;
+}
+void live_stop(void)
+{
+    if(!live_enabled)return;
+    SetEvent(live_stop_event);
+    WaitForSingleObject(live_thread,INFINITE);
+    CloseHandle(live_thread);CloseHandle(live_stop_event);
+    live_enabled=0;
 }

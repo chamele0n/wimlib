@@ -168,7 +168,7 @@ libwim_la_SOURCES += src/ntfs-3g_apply.c	\
 endif
 
 if WINDOWS_NATIVE_BUILD
-libwim_la_SOURCES += src/adaptive.c src/adaptive.h src/adaptive_policy.h \
+libwim_la_SOURCES += src/adaptive.c src/live.h src/adaptive.h src/adaptive_policy.h \
                      src/lzx_gpu.c src/lzx_gpu.h src/gpu_io.h src/wimboot.c			\
 		     src/win32_common.c			\
 		     src/win32_apply.c			\

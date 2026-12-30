@@ -7,7 +7,7 @@ struct limits {
     int lo, hi, lanes, pool, batch, decode, work;
     int high[4], samples[4], emergency, recovery, cooldown, tune, interval, gain;
     int reserve_ram, reserve_vram, warm, max_step, aggression, steady, mem_cool;
-    int baseline, warm_batch;
+    int baseline, warm_batch, warm_cost;
 };
 struct sample {
     double value[4]; /* Negative means unavailable. */
@@ -44,13 +44,20 @@ static void begin_control(struct controller *c,struct limits l)
     c->cfg=l;
     int warm=l.warm>=l.lo && l.warm<=l.hi && l.baseline>=0 &&
              l.baseline<l.high[CPU_LOAD]-20;
-    c->now.workers=warm?greater(l.lo,l.warm*9/10):l.lo;
+    int pct=l.baseline<10?100:l.baseline<25?90:l.baseline<40?75:l.baseline<60?50:0;
+    warm=warm && pct;
+    c->now.workers=warm?greater(l.lo,l.warm*pct/100):l.lo;
+    if(warm && l.warm_cost>=25) c->cost=l.warm_cost/100.0;
     c->now.lanes=l.lanes;
     c->now.batch=greater(l.work,lesser(l.batch,warm && l.warm_batch>0?l.warm_batch:64));
     c->now.pool=l.pool;
     c->now.decode=l.decode;
     c->last_workers=c->now.workers;
     for(int i=0;i<AXES;i++) c->axis[i].due=2;
+    if(warm && pct==100){
+        c->axis[WORKERS].due=l.tune+1;
+        if(l.warm_batch==c->now.batch) c->axis[DISPATCH].due=l.tune+1;
+    }
 }
 static int predict(const struct controller *c,double cpu)
 {

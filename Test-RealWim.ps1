@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.3-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.4-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -48,6 +48,14 @@ param(
     [switch]$AutoTune,
     [switch]$Telemetry,
     [switch]$PublishCounters,
+    [switch]$LiveMetrics,
+    [switch]$VerifyOnly,
+    [switch]$PackOffsets,
+    [switch]$PruneRuns,
+    [switch]$PrefetchParser,
+    [switch]$PrioritizeOutput,
+    [ValidateSet(8,16,32,64)][int]$DecodeBatch=16,
+    [ValidateSet(8,16,32,64)][int]$VerifyBatch=16,
     [string]$WorkRoot=$env:TEMP,
     [ValidatePattern('^(all|[1-9][0-9]*)$')][string]$Index='all',
     [ValidateRange(1,64)][int]$Threads=12,
@@ -67,13 +75,16 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.3 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V7.4 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
-    if(!$policy.Enabled){throw 'Use -PublishCounters with adaptive tuning.'}
+    $LiveMetrics=$true
     . "$PSScriptRoot\WimPerfMon.ps1"
     Initialize-WimPublisher
+}
+if($PackOffsets -and ($Backend -ne 'OpenCL' -or ($Quality -join ',') -ne 'Short' -or ($Layout -join ',') -ne 'Compact')){
+    throw 'Use -PackOffsets with OpenCL, Short and Compact only.'
 }
 if($policy.Enabled -and $AutoTune){throw 'Use the fixed grid or live tuning separately.'}
 if($policy.Enabled -and !$PSBoundParameters.ContainsKey('ParallelDecode')){$ParallelDecode=$true}
@@ -117,14 +128,23 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
     $envs['WIMLIB_GPU']=([int]$gpu).ToString()
     if($Device -ne 'Auto' -or $Program -eq $v7){$envs['WIMLIB_GPU_DEVICE']=$Device}
     $envs['WIMLIB_GPU_METRICS']='1'
+    $phase=if($Label -like 'source*-verify'){1}elseif($Label -like '*-info'){2}elseif($Label -like '*-verify'){5}elseif($gpu){4}else{3}
+    $observe=$LiveMetrics -and $Program -eq $v7
+    if($session74){$session74.Begin($phase)}
+    if($observe){$envs['WIMLIB_GPU_LIVE']='1'}
     if($ParallelDecode -and $Program -eq $v7 -and $Label -match '-(export|verify)$'){
         $envs['WIMLIB_GPU_PARALLEL_DECODE']='1'
+        $envs['WIMLIB_GPU_DECODE_BATCH']=if($phase -in 1,5){"$VerifyBatch"}else{"$DecodeBatch"}
         $envs['WIMLIB_GPU_DECODERS']=if($Label -like '*-verify'){"$VerifyThreads"}else{"$DecodeThreads"}
     }
     if($gpu){
         if($mode -ne 'V6'){
-            $script:runCache=Set-WimPolicy $envs $policy "real-$format-$choice-$BatchChunks-$Buffers-$depth-$WorkChunks-$FastParser-$ParallelDecode-$ScalarParser-$FullValidation-$ReadAhead-$Index" $n
+            $script:runCache=Set-WimPolicy $envs $policy "real-$format-$choice-$BatchChunks-$Buffers-$depth-$WorkChunks-$FastParser-$ParallelDecode-$ScalarParser-$FullValidation-$ReadAhead-$Index-$PackOffsets-$PruneRuns-$PrefetchParser-$PrioritizeOutput-$DecodeBatch" $n
             $envs['WIMLIB_GPU_BACKEND']=$Backend
+            $envs['WIMLIB_GPU_PACK15']="$([int]$PackOffsets.IsPresent)"
+            $envs['WIMLIB_GPU_PRUNE']="$([int]$PruneRuns.IsPresent)"
+            $envs['WIMLIB_GPU_PREFETCH']="$([int]$PrefetchParser.IsPresent)"
+            $envs['WIMLIB_GPU_ORDERED']="$([int]$PrioritizeOutput.IsPresent)"
             $envs['WIMLIB_GPU_LAYOUT']=$format
             $envs['WIMLIB_GPU_FAST']="$([int]$FastParser.IsPresent)"
         }
@@ -147,16 +167,34 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
         }
         if (!$p.Start()) {throw "Failed to start $Program"}
         $out=$p.StandardOutput.ReadToEndAsync()
-        if($PublishCounters -and $gpu -and $mode -ne 'V6'){
-            $err=[WimCounters73]::Read($p.StandardError,$script:WimCategory,"export-$($p.Id)",[string[]]@($script:WimCounters.Keys),[string[]]@($script:WimCounters.Values))
+        if($session74 -and $observe){
+            $err=$session74.Read($p.StandardError)
         }else{$err=$p.StandardError.ReadToEndAsync()}
         # Return to PowerShell often enough to process a pipeline stop.
-        while (!$p.WaitForExit(100)) { [void]$p.Id }
+        $confirmed=$false
+        while (!$p.WaitForExit(100)) {
+            if($session74 -and !$confirmed -and $session74.Samples -gt 0){
+                $confirmed=$true
+                Write-Host "PerfMon receiving $Label samples (phase $phase)."
+            }
+        }
         $seconds=($p.ExitTime - $p.StartTime).TotalSeconds
         [IO.File]::WriteAllText("$root\$Label.out",$out.GetAwaiter().GetResult())
         $stderr=$err.GetAwaiter().GetResult()
         [IO.File]::WriteAllText("$root\$Label.err",$stderr)
-        if($stderr.Contains('[publish-error]')){Write-Warning "Counter publication failed. See $Label.err"}
+        if($observe){
+            $snapshots=@(foreach($line in $stderr.Replace([string][char]0,'') -split '\r?\n'){
+                if($line -notmatch '\[live\] ms='){continue}
+                $snap=[ordered]@{Step=$Label;Phase=$phase}
+                foreach($pair in [regex]::Matches($line,'(\w+)=([^\s]+)')){$snap[$pair.Groups[1].Value]=$pair.Groups[2].Value}
+                [pscustomobject]$snap
+            })
+            if($snapshots.Count){
+                $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
+                if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
+            }else{Write-Warning "No native observations for $Label. Check the V7.4 build."}
+            if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
+        }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}
         return $seconds
     } finally {
@@ -188,6 +226,29 @@ function Get-MedianValue($values){
     [math]::Round(($sorted[$lo]+$sorted[$hi])/2.0,3)
 }
 
+$session74=$null
+try{
+if($PublishCounters){
+    $instance74="wim-$PID-"+[guid]::NewGuid().ToString('N').Substring(0,6)
+    $session74=New-WimPublisher $instance74
+}
+if($VerifyOnly){
+    $timings=foreach($trial in 1..$Iterations){
+        $step="source-$trial-verify"
+        $elapsed=Invoke-WimTestStep $step @('verify',$src.FullName)
+        $raw=[IO.File]::ReadAllText("$root\$step.err").Replace([string][char]0,'')
+        $verifyRow=[ordered]@{Trial=$trial;Seconds=[math]::Round($elapsed,4);Parallel=[bool]$ParallelDecode;Threads=$VerifyThreads;Batch=$VerifyBatch}
+        foreach($key in 'read','decode','hash'){
+            $ns=0L
+            foreach($m in [regex]::Matches($raw,"\b$($key)Ns=(\d+)")){$ns+=[long]$m.Groups[1].Value}
+            $verifyRow["$($key)Ms"]=[math]::Round($ns/1e6,3)
+        }
+        [pscustomobject]$verifyRow
+    }
+    $timings | Export-Csv "$root\verification.csv" -NoTypeInformation -Encoding UTF8
+    $timings | Format-Table -AutoSize
+    return
+}
 $null=Invoke-WimTestStep source-verify @('verify',$src.FullName)
 $null=Invoke-WimTestStep source-info @('info',$src.FullName)
 $rows=@()
@@ -239,6 +300,10 @@ for($i=1;$i -le $Iterations;$i++){
         $sec=Invoke-WimTestStep "$label-export" @('export',$src.FullName,$Index,$file,'--recompress','--compress=LZX:50','--chunk-size=32768',"--threads=$n",'--include-integrity') -Program $runExe
         $verifySec=Invoke-WimTestStep "$label-verify" @('verify',$file)
         $null=Invoke-WimTestStep "$label-info" @('info',$file)
+        $diag=[IO.File]::ReadAllText("$root\$label-verify.err").Replace([string][char]0,'')
+        $verifyRead=Read-Total readNs
+        $verifyDecode=Read-Total decodeNs
+        $verifyHash=Read-Total hashNs
         $diag=[IO.File]::ReadAllText("$root\$label-export.err").Replace([string][char]0,'')
         $gpu=0L
         $cpu=0L
@@ -260,6 +325,10 @@ for($i=1;$i -le $Iterations;$i++){
         if($live){Save-WimSamples $diag $root $label $script:runCache ($status -eq 'GPU' -and $actual -eq $Backend)}
         $bytes=(Get-Item -LiteralPath $file).Length
         $r=[pscustomobject]@{
+            VerifyReadMs=$verifyRead;VerifyDecodeMs=$verifyDecode;VerifyHashMs=$verifyHash
+            LiveMetrics=[bool]$LiveMetrics;DecodeBatch=$DecodeBatch;VerifyBatch=$VerifyBatch
+            PackOffsets=($mode -notin 'CPU','V6' -and $PackOffsets);PruneRuns=($mode -notin 'CPU','V6' -and $PruneRuns)
+            PrefetchParser=($mode -notin 'CPU','V6' -and $PrefetchParser);PrioritizeOutput=($mode -notin 'CPU','V6' -and $PrioritizeOutput)
             Adaptive=$live;ProfileName=$policy.Profile;DecodeThreads=$DecodeThreads;VerifyThreads=$VerifyThreads
             TileSize=$TileSize;TileThreshold=$TileThreshold;TileChunks=Read-Total tileChunks;CompactChunks=Read-Total compactChunks
             Layout=$format;Backend=$actual;VerifySeconds=[math]::Round($verifySec,4)
@@ -325,4 +394,10 @@ if($v6Sec){
         Sort-Object MedianBytes,Seconds | Select-Object -First 1
     if($best){Write-Host "Smallest verified V7 output within V6 time: $($best.Mode), threads $($best.Threads), queue $($best.QueueDepth)."}
     else{Write-Host 'No fully accelerated V7 configuration matched V6 time.'}
+}
+}finally{
+    if($session74){
+        $session74.Dispose()
+        if($session74.Error){Write-Warning $session74.Error}
+    }
 }
