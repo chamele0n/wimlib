@@ -127,7 +127,14 @@ verify_resident76(struct list_head *list,struct verify_blob_list_ctx *ctx)
      * Only GPU candidates in a measured window need a reference replay. */
     LIST_HEAD(reference);
     const char *warm=getenv("WIMLIB_GPU_VERIFY_WARM");
-    int cached=choose && warm && !strcmp(warm,"1");
+    int prior=choose?hint_load(&ctx->hint,ctx->progress->verify_streams.wimfile,g):0;
+    if(prior==2){
+        fwprintf(stderr,L"[verify-policy] cached CPU, verifying all streams on CPU\n");
+        resident_close(g);
+        return 0;
+    }
+    if(prior==1)resident_warm(g);
+    int cached=choose && (prior==1 || (warm && !strcmp(warm,"1")));
     unsigned long long next_probe=cached?32:0,probe_start=0,helper_ns=0;
     unsigned long long window_bytes=0,measured=0;
     unsigned probe_left=0,rotation=0;
@@ -310,6 +317,11 @@ verify_resident76(struct list_head *list,struct verify_blob_list_ctx *ctx)
         stop?L"cpu":!submitted?L"unavailable":L"hybrid",samples,cpu_ns,gpu_ns,concurrent,limit/1024);
     fwprintf(stderr,L"[resident] streams=%llu verified=%llu crosscheck=%d failed=%d totalBytes=%llu\n",
         matched,verified,compare,failed,(unsigned long long)ctx->progress->verify_streams.total_bytes);
+    if(!ret && choose && !failed && !resident_skipped(g) &&
+       samples>=3 && measured>=(16ULL<<20) && cpu_ns && gpu_ns){
+        if(!stop && cpu_ns>1.03*gpu_ns)ctx->hint.decision=1;
+        if(stop && gpu_ns>1.15*cpu_ns)ctx->hint.decision=2;
+    }
     if(!ret && compare && (!matched || failed))ret=WIMLIB_ERR_UNSUPPORTED;
     resident_close(g);
     return ret;

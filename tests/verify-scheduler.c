@@ -35,8 +35,13 @@ struct blob_descriptor {
     unsigned char hash[20];
     unsigned visits;
 };
+#include "../src/verify_hint.h"
+int resident_identity(struct resident76 *g,char *s,char *d,unsigned n){return 0;}
+int resident_skipped(struct resident76 *g){return 0;}
+void resident_warm(struct resident76 *g){}
 struct verify_blob_list_ctx {
-    struct progress {struct {unsigned total_bytes;}verify_streams;} *progress;
+    struct progress {struct {unsigned total_bytes;const wchar_t *wimfile;}verify_streams;} *progress;
+    struct verify_hint hint;
 };
 static int scenario,jobs,reads,waiting;
 static unsigned long long ticks;
@@ -64,7 +69,7 @@ static int full_pread(int *fd,u8 *p,unsigned size,unsigned pos){return scenario=
 unsigned long long wgpu_io_start(void){return 0;}
 void wgpu_io_stop(unsigned k,unsigned long long t){}
 unsigned long long wgpu_now(void){return ++ticks;}
-struct resident76 *resident_open(void){return (struct resident76 *)&jobs;}
+struct resident76 *resident_open(void){return scenario>=13?NULL:(struct resident76 *)&jobs;}
 void resident_close(struct resident76 *g){assert(!waiting);}
 unsigned resident_limit(void){return 262144;}
 unsigned resident_capacity(struct resident76 *g){return 2;}
@@ -94,8 +99,8 @@ int resident_run(struct resident76 *g,struct resident_batch *b)
 int main(void)
 {
     _putenv("WIMLIB_GPU_RESIDENT=1");
-    for(scenario=0;scenario<=12;scenario++){
-        _putenv(scenario==1 || scenario==9?"WIMLIB_GPU_CROSSCHECK=1":"WIMLIB_GPU_CROSSCHECK=0");
+    for(scenario=0;scenario<=14;scenario++){
+        _putenv(scenario==1 || scenario==9 || scenario==14?"WIMLIB_GPU_CROSSCHECK=1":"WIMLIB_GPU_CROSSCHECK=0");
         _putenv(scenario==3 || scenario==8 || scenario>=11?"WIMLIB_GPU_VERIFY_CHOOSE=1":"WIMLIB_GPU_VERIFY_CHOOSE=0");
         _putenv(scenario==12?"WIMLIB_GPU_VERIFY_WARM=1":"WIMLIB_GPU_VERIFY_WARM=0");
         jobs=reads=0;
@@ -113,6 +118,8 @@ int main(void)
             list_add_tail(&b[i].extraction_list,&list);
         }
         int rc=verify_resident76(&list,&ctx);
+        if(scenario==14){assert(rc==WIMLIB_ERR_UNSUPPORTED);continue;}
+        if(scenario==13){assert(!rc && !jobs && !cpu77(&list,&ctx) && reads==count);continue;}
         if(scenario==5 || scenario==10){assert(rc==4);continue;}
         if(scenario==6){assert(rc==9);continue;}
         assert(!rc && !cpu77(&list,&ctx));

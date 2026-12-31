@@ -336,6 +336,10 @@ static void drop_runtime(struct runtime *g,unsigned worker)
 
 static struct runtime *make_runtime(unsigned worker,const char *src)
 {
+    if(flag("WIMLIB_GPU_DISABLE_OPENCL")){
+        fwprintf(stderr,L"[wim-gpu] OpenCL disabled by WIMLIB_GPU_DISABLE_OPENCL\n");
+        return NULL;
+    }
     struct runtime *g=calloc(1,sizeof(*g));
     cl_int err=0;
     if (!g) {host_error(worker,"calloc.runtime",0);return NULL;}
@@ -561,7 +565,7 @@ static int open_cuda(struct gpu_search *g)
     if(!n || n>=1000) return 0;
     wchar_t *base=wcsrchr(path,L'\\');
     if(!base) return 0;
-    wcscpy(base+1,L"wim-gpu-v7.9.dll");
+    wcscpy(base+1,L"wim-gpu-v8.0-rc1.dll");
     g->plugin=LoadLibraryExW(path,NULL,0x900);
     if(!g->plugin) return 0;
     int (*init)(void **,const char *,unsigned,unsigned,unsigned char **,unsigned char **);

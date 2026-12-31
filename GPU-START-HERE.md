@@ -1,4 +1,8 @@
-# V7.9 Windows x64 GPU experiments
+# Windows x64 GPU fork 8.0 RC1
+
+Start with the [RC1 release checks](RC1.md). The later historical sections
+record experiments from earlier releases. Use the RC1 sequence below for
+current defaults.
 
 Use a fresh folder without spaces. Keep each executable with its own DLLs.
 These examples use Windows PowerShell 5.1 and the MSYS2 CLANG64 setup from
@@ -6,13 +10,14 @@ V6. Install the vendor's OpenCL GPU runtime. The standard build does not
 require the CUDA toolkit. The executable defaults to CPU compression outside
 the benchmark scripts. All experimental modes produce normal LZX streams.
 
-## V7.9 first run
+## RC1 benchmark
 
 Extract the source ZIP and run Windows PowerShell on the test PC. Existing
 PerfMon registrations can stay. Omit PublishCounters if unregistered.
 
-    Set-Location "$HOME\Desktop\wimlib-v7.9"
+    Set-Location "$HOME\Desktop\wimlib-v8.0-rc1"
     .\Build-Windows.ps1
+    .\Test-WimRelease.ps1 -RequireGpu
     $case = @{
         SourceWim = 'E:\sources\install.wim'
         Threads = 20
@@ -71,7 +76,7 @@ coverage and is intended for supported images.
 
 ### Windows commands outside the benchmark
 
-    $exe = ".\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe"
+    $exe = ".\wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin\wimlib-imagex.exe"
     & $exe verify E:\sources\install.wim --gpu
     & $exe verify E:\sources\install.wim --cpu-only
     & $exe export E:\sources\install.wim all .\new-test.wim --recompress --compress=LZX:50 --chunk-size=32768 --gpu --adaptive-workers
@@ -88,7 +93,7 @@ PerfMon categories are unchanged. If they were already registered, skip
 installation. Otherwise run .\WimPerfMon.ps1 -Install once elevated or
 replace PublishCounters below with LiveMetrics for CSV only.
 
-    Set-Location "$HOME\Desktop\wimlib-v7.9"
+    Set-Location "$HOME\Desktop\wimlib-v8.0-rc1"
     .\Build-Windows.ps1
     $v78 = @{
         SourceWim='E:\sources\install.wim'
@@ -182,7 +187,7 @@ and I/O settings. The following Windows flags do not launch a benchmark.
 
 ### Windows command line
 
-    $exe = ".\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe"
+    $exe = ".\wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin\wimlib-imagex.exe"
     & $exe verify E:\sources\install.wim --gpu-crosscheck
     & $exe verify E:\sources\install.wim --gpu-verify
     & $exe verify E:\sources\install.wim --gpu-verify-auto
@@ -293,7 +298,7 @@ times and verified bytes before adopting any configuration.
 
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v7.9"
+    Set-Location "$HOME\Desktop\wimlib-v8.0-rc1"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -633,7 +638,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 
@@ -641,7 +646,7 @@ V7 handles selected-index export and final recompression. Plain -CompactWim
 keeps DISM export. The V7 defaults are Short, Compact, Auto device and OpenCL.
 Use -V7Device, -V7Backend, -V7Layout, -V7Quality, -V7Threads or -V7ParallelDecode
 to override. The smaller verified WIM wins unless -ForceV7Output is supplied.
-V7.9 enables parallel decode by default and uses ranking and parsing for
+RC1 enables parallel decode by default and uses ranking and parsing for
 OpenCL Short Compact. With -WimlibV7Path the scripts check the source,
 candidate and retained WIM. Choose -V7Verify Auto (default), CPU, Resident
 or CrossCheck. Use CPU verification with CUDA. Include the extra source

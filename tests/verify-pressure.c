@@ -37,6 +37,15 @@ int main(void)
     for(int j=0;j<2;j++)verification_peak(&m,10);
     for(int j=0;j<7;j++)verification_peak(&m,j==3?10:99);
     assert(m.saturated);
+    verify_adjust(&m,load);
+    m.balanced=1;
+    for(int j=0;j<4;j++)verification_peak(&m,100);
+    assert(!m.saturated);
+    verification_peak(&m,-1);
+    for(int j=0;j<4;j++)verification_peak(&m,99);
+    assert(!m.saturated);
+    verification_peak(&m,100);
+    assert(m.saturated);
     puts("Verification spikes, sustained pressure, recovery and ceiling passed.");
     return 0;
 }

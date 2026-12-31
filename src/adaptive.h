@@ -19,6 +19,7 @@ unsigned tune_decoders(void);
 int wgpu_result_room(void);
 struct verify_meter;
 struct verify_meter *verify_meter_open(struct gpu_search *);
+void verify_meter_warm(struct verify_meter *);
 unsigned verify_meter_depth(struct verify_meter *);
 unsigned verify_meter_duty(struct verify_meter *);
 void verify_meter_close(struct verify_meter *);

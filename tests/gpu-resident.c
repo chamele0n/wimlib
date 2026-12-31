@@ -3,6 +3,13 @@
 #include "../src/lzx_gpu.c"
 #include <bcrypt.h>
 #include <assert.h>
+static clGetEventProfilingInfo_fn real_info;
+static int transient;
+static cl_int CL_API_CALL delayed_info(cl_event e,cl_profiling_info key,size_t n,void *out,size_t *size)
+{
+    if(transient>0){transient--;return CL_PROFILING_INFO_NOT_AVAILABLE;}
+    return real_info(e,key,n,out,size);
+}
 struct test_job {struct resident76 *lane;struct resident_batch *batch;int rc;};
 static void run_job(void *opaque,unsigned i)
 {
@@ -27,6 +34,9 @@ static void lens(unsigned char *p,unsigned n,int a,int b)
 int main(void)
 {
     _putenv("WIMLIB_GPU_RESIDENT=1");
+    _putenv("WIMLIB_GPU_DISABLE_OPENCL=1");
+    assert(!resident_open());
+    _putenv("WIMLIB_GPU_DISABLE_OPENCL=0");
     struct resident76 *g=resident_open();
     if(!g)return 2;
     struct resident_batch *b=calloc(1,sizeof(*b));
@@ -51,6 +61,13 @@ int main(void)
     assert(!BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA1_ALGORITHM,NULL,0));
     assert(!BCryptHash(alg,NULL,0,expected,65536,md,20));
     assert(!resident_run(g,b) && b->ok[0] && b->ok[1] && !memcmp(md,b->hashes[0],20));
+    real_info=g->r->clGetEventProfilingInfo;
+    g->r->clGetEventProfilingInfo=delayed_info;
+    transient=4;
+    assert(!resident_run(g,b) && g->recovered>=1 && !memcmp(md,b->hashes[0],20));
+    transient=6;
+    assert(!resident_run(g,b) && g->missing>=1 && !memcmp(md,b->hashes[0],20));
+    g->r->clGetEventProfilingInfo=real_info;
     /* Literal followed by recent-offset matches. */
     memset(b->input,0,1024);bit=0;
     emit(b->input,1,3);emit(b->input,0,1);emit(b->input,257,16);

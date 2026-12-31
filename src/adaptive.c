@@ -718,10 +718,17 @@ struct verify_meter {
     struct sensors s;
     struct nv_reader nv;
     ULONGLONG last,last_nv;
-    unsigned depth,max_depth,readings,peaks,windows,saturated,cool;
+    unsigned balanced,depth,max_depth,readings,peaks,windows,saturated,cool;
     int latest;
     unsigned duty,cap,hot[3],limit[3],samples[3],healthy;
 };
+void verify_meter_warm(struct verify_meter *m)
+{
+    MEMORYSTATUSEX initial={0};initial.dwLength=sizeof(initial);
+    if(m && m->max_depth>=2 && m->s.dedicated_mib>=4096 &&
+       GlobalMemoryStatusEx(&initial) && initial.dwMemoryLoad<60 &&
+       initial.ullAvailPhys>=(4ULL<<30))m->depth=2;
+}
 struct verify_meter *verify_meter_open(struct gpu_search *gpu)
 {
     struct verify_meter *m=calloc(1,sizeof(*m));
@@ -734,12 +741,8 @@ struct verify_meter *verify_meter_open(struct gpu_search *gpu)
     m->latest=-1;
     m->depth=1;
     m->max_depth=SET(VERIFY_QUEUES,8,1,8);
-    MEMORYSTATUSEX initial={0};initial.dwLength=sizeof(initial);
-    /* Discrete adapters with ample host headroom can start one step higher
-     * on a validated warm profile. Otherwise require measured headroom. */
-    if(SET(VERIFY_WARM,0,0,1) && m->max_depth>=2 && s->dedicated_mib>=4096 &&
-       GlobalMemoryStatusEx(&initial) && initial.dwMemoryLoad<60 &&
-       initial.ullAvailPhys>=(4ULL<<30))m->depth=2;
+    if(SET(VERIFY_WARM,0,0,1))verify_meter_warm(m);
+    m->balanced=SET(VERIFY_BALANCED,1,0,1);
     m->limit[0]=SET(MAX_GPU,85,10,100);
     m->limit[1]=SET(MAX_RAM,75,10,100);
     m->limit[2]=SET(MAX_VRAM,85,10,100);
@@ -799,7 +802,10 @@ static void verification_peak(struct verify_meter *m,int reading)
     m->peaks=((m->peaks<<1)|(reading>=95))&255;
     if(m->readings<8)m->readings++;
     m->windows=m->readings>=4 && high_four(m->peaks);
-    if(m->readings==8 && m->windows && high_four(m->peaks>>4)){
+    /* Balanced reacts to five consecutive half-second peaks, while
+     * still filtering isolated bursts and intermittent short spikes. */
+    if((m->balanced && m->readings>=5 && (m->peaks&31)==31) ||
+       (m->readings==8 && m->windows && high_four(m->peaks>>4))){
         m->saturated=1;m->readings=m->windows=m->peaks=0;
     }
 }

@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "verify_hint.h"
 #include "wimlib/file_io.h"
 #include "wimlib/resource.h"
 #include "wimlib/sha1.h"
@@ -57,6 +58,9 @@ struct verify_blob_list_ctx {
 	void *progctx;
 	union wimlib_progress_info *progress;
 	u64 next_progress;
+#ifdef _WIN32
+    struct verify_hint hint;
+#endif
 };
 
 static int
@@ -190,11 +194,15 @@ wimlib_verify_wim(WIMStruct *wim, int verify_flags)
 	verify_control_begin();
     wgpu_io_begin();
 #ifdef _WIN32
+    memset(&ctx.hint,0,sizeof(ctx.hint));
     ret=verify_resident76(&blob_list,&ctx);
 #endif
     if(!ret)ret = read_blob_list(&blob_list,
 			      offsetof(struct blob_descriptor, extraction_list),
 			      &cbs, VERIFY_BLOB_HASHES);
+#ifdef _WIN32
+    if(!ret)hint_save(&ctx.hint);
+#endif
     wgpu_io_end();
     verify_control_end();
     return ret;

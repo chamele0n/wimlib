@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -110,7 +110,7 @@ if($ResidentVerify -and $Backend -ne 'OpenCL'){throw 'Resident verification requ
 function Read-VerificationStats([string]$text,[bool]$requested,$cache=$outputCache){
     $choicePath=$cache.Path
     $cachedCpu=$cache.Mode -eq 'CPU'
-    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L;Choice='CPU';CachedHint=$cache.Mode;SampleMiB=0;HybridMiBps=0;CpuEstimateMiBps=0;ProbeCount=0;ProbeCpuMs=0;ProbeGpuMs=0;ConcurrentCpuMiB=0;GpuDecodeMs=0;GpuHashMs=0;GpuTransferMs=0;MissingEvents=0;ResidentLimitKiB=$ResidentLimitKiB;VerifyDutyCap=$VerifyDutyPercent;QueueCeiling=$VerifyQueueDepth;PeakQueued=0;SubmittedBatches=0;ReorderedBatches=0;StolenMiB=0;PipelineIntegrity=[bool]$PipelineIntegrity}
+    $stats=[ordered]@{IntegrityThreads=$IntegrityThreads;TableCheckMs=0.0;ResidentRequested=$requested;ResidentStatus='CPU';GpuVerifiedPct=0;GpuVerifiedBytes=0L;ResidentUploadBytes=0L;ResidentDownloadBytes=0L;ResidentStreams=0L;RetryChunks=0L;Choice='CPU';CachedHint=$(if($requested){$cache.Mode}else{'None'});SampleMiB=0;HybridMiBps=0;CpuEstimateMiBps=0;ProbeCount=0;ProbeCpuMs=0;ProbeGpuMs=0;ConcurrentCpuMiB=0;GpuDecodeMs=0;GpuHashMs=0;GpuTransferMs=0;RecoveredEvents=0;MissingEvents=0;ResidentLimitKiB=$ResidentLimitKiB;VerifyDutyCap=$VerifyDutyPercent;QueueCeiling=$VerifyQueueDepth;PeakQueued=0;SubmittedBatches=0;ReorderedBatches=0;StolenMiB=0;PipelineIntegrity=[bool]$PipelineIntegrity}
     $table=[regex]::Match($text,'\[integrity\] check tableNs=(\d+)')
     if($table.Success){$stats.TableCheckMs=[math]::Round([long]$table.Groups[1].Value/1e6,3)}
     if($requested -and $cachedCpu){
@@ -156,12 +156,13 @@ function Read-VerificationStats([string]$text,[bool]$requested,$cache=$outputCac
             $stats.ConcurrentCpuMiB=[math]::Round([double]$decision.Groups[5].Value/1MB,2)
             if($AutoVerify -and $stats.Choice -eq 'cpu'){$stats.ResidentStatus='Auto CPU'}
         }
-        $stages=[regex]::Match($text,'\[resident-profile\] gpuDecodeNs=(\d+) gpuHashNs=(\d+) gpuTransferNs=(\d+) missing=(\d+)')
+        $stages=[regex]::Match($text,'\[resident-profile\] gpuDecodeNs=(\d+) gpuHashNs=(\d+) gpuTransferNs=(\d+) missing=(\d+)(?: recovered=(\d+))?')
         if($stages.Success){
             $stats.GpuDecodeMs=[math]::Round([double]$stages.Groups[1].Value/1e6,3)
             $stats.GpuHashMs=[math]::Round([double]$stages.Groups[2].Value/1e6,3)
             $stats.GpuTransferMs=[math]::Round([double]$stages.Groups[3].Value/1e6,3)
             $stats.MissingEvents=[long]$stages.Groups[4].Value
+            $stats.RecoveredEvents=[long]$stages.Groups[5].Value
         }
         $policyLog=[regex]::Match($text,'\[verify-policy\] warm=\d+ measuredBytes=(\d+)')
         if($policyLog.Success){
@@ -200,7 +201,7 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V7.9 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V8.0-rc1 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
@@ -241,7 +242,7 @@ if($AutoVerify -and !$NoProfileCache -and $env:LOCALAPPDATA -and ($VerifyOnly -o
         $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
             Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
         if(!$adapters.Count){throw 'No adapter identity'}
-        $key="V7.9|$env:PROCESSOR_IDENTIFIER|$($adapters -join ',')|$Device|$($src.FullName)|$($src.Length)|$($src.LastWriteTimeUtc.Ticks)|$VerifyOnly|$Index|$Quality|$Layout|$GpuRank|$GpuParse|$VerifyThreads|$VerifyBatch|$VerifyQueueDepth|$VerifyDutyPercent|$ResidentLimitKiB|$ParallelDecode|$AdaptiveVerify|$OverlapVerify|$DisableNvml|$Profile|$MaxGpuPercent|$PipelineIntegrity|$((Get-Item -LiteralPath $v7).LastWriteTimeUtc.Ticks)"
+        $key="V8.0-rc1|$env:PROCESSOR_IDENTIFIER|$($adapters -join ',')|$Device|$($src.FullName)|$($src.Length)|$($src.LastWriteTimeUtc.Ticks)|$VerifyOnly|$Index|$Quality|$Layout|$GpuRank|$GpuParse|$VerifyThreads|$VerifyBatch|$VerifyQueueDepth|$VerifyDutyPercent|$ResidentLimitKiB|$ParallelDecode|$AdaptiveVerify|$OverlapVerify|$DisableNvml|$Profile|$MaxGpuPercent|$PipelineIntegrity|$((Get-Item -LiteralPath $v7).LastWriteTimeUtc.Ticks)"
         $key+="|$Threads|$BatchChunks|$QueueDepth|$WorkChunks|$MaxRamPercent|$MaxVramPercent|$MaxCpuPercent|$GpuHighSamples|$HighSamples|$($v7)"
         foreach($role in 'Source','Output'){
             $hash=[Security.Cryptography.SHA256]::Create()
@@ -296,6 +297,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             $envs['WIMLIB_GPU_NVML']="$([int](!$DisableNvml))"
             $envs['WIMLIB_GPU_VERIFY_CHOOSE']="$([int][bool]$AutoVerify)"
             $envs['WIMLIB_GPU_RESIDENT_KIB']="$ResidentLimitKiB"
+            $envs['WIMLIB_GPU_VERIFY_BALANCED']="$([int]($Profile -ne 'Throughput'))"
             $envs['WIMLIB_GPU_VERIFY_DUTY']="$VerifyDutyPercent"
             foreach($k in 'MAX_GPU','MAX_RAM','MAX_VRAM','GPU_SAMPLES','RAM_SAMPLES','VRAM_SAMPLES'){
                 $envs["WIMLIB_GPU_$k"]=[string]$policy.Vars[$k]
@@ -380,7 +382,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             if($snapshots.Count){
                 $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
                 if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
-            }else{Write-Warning "No native observations for $Label. Check the V7.9 build."}
+            }else{Write-Warning "No native observations for $Label. Check the V8.0-rc1 build."}
             if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
         }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}

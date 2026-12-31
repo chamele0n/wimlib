@@ -4499,6 +4499,9 @@ version(void)
 "Report bugs to "PACKAGE_BUGREPORT".\n"
 	);
 	tfprintf(stdout, fmt, wimlib_get_version_string());
+#ifdef _WIN32
+    tfprintf(stdout,T("Windows GPU fork 8.0 RC1 (OpenCL)\n"));
+#endif
 }
 
 static void
@@ -4560,6 +4563,16 @@ usage(int cmd, FILE *fp)
 	tfprintf(fp, T("Usage:\n"));
 	print_usage_string(cmd, fp);
 	tfprintf(fp, T("\n"));
+#ifdef _WIN32
+    if(cmd==CMD_VERIFY)
+        tfprintf(fp,T("  --gpu [--no-gpu-cache]  Automatically choose CPU or hybrid verification\n"
+                      "  --cpu-only              Use CPU verification\n"
+                      "  --gpu-verify            Request OpenCL with CPU fallback\n"
+                      "  --gpu-crosscheck        Require GPU coverage and compare with CPU\n"));
+    if(cmd==CMD_EXPORT || cmd==CMD_CAPTURE || cmd==CMD_APPEND || cmd==CMD_OPTIMIZE || cmd==CMD_UPDATE)
+        tfprintf(fp,T("  --gpu or --cpu-only     Select acceleration for 32 KiB LZX compression\n"
+                      "  --adaptive-workers      Adjust worker count during compression\n"));
+#endif
 	recommend_man_page(cmd, fp);
 }
 
@@ -4568,7 +4581,7 @@ usage_all(FILE *fp)
 {
 #ifdef _WIN32
     tfprintf(fp,T("Windows LZX compression: --gpu or --cpu-only, optional --adaptive-workers\n"
-                  "Verify: --gpu (automatic), --gpu-verify (forced), --gpu-verify-auto or --gpu-crosscheck\n"));
+                  "Verify: --gpu (automatic), --no-gpu-cache with --gpu, --gpu-verify (request GPU), --gpu-crosscheck\n"));
 #endif
 	tfprintf(fp, T("Usage:\n"));
 	for (int cmd = 0; cmd < CMD_MAX; cmd++) {
@@ -4671,10 +4684,11 @@ main(int argc, tchar **argv)
     /* Windows imagex flags use the same per-process switches as the PS harness.
      * Preserve operands after --. The library remains opt-in for other callers. */
     if(cmd!=CMD_NONE){
-        int auto77=0,force77=0,gpu76=0,cpu76=0,adapt76=0,res76=0,check76=0,stop76=0,out76=1;
+        int nocache=0,auto77=0,force77=0,gpu76=0,cpu76=0,adapt76=0,res76=0,check76=0,stop76=0,out76=1;
         for(int i=1;i<argc;i++){
             if(!wcscmp(argv[i],L"--"))stop76=1;
             if(!stop76){
+                if(!wcscmp(argv[i],L"--no-gpu-cache")){nocache=1;continue;}
                 if(!wcscmp(argv[i],L"--gpu")){gpu76=1;continue;}
                 if(!wcscmp(argv[i],L"--cpu-only")){cpu76=1;continue;}
                 if(!wcscmp(argv[i],L"--adaptive-workers")){adapt76=1;continue;}
@@ -4689,7 +4703,9 @@ main(int argc, tchar **argv)
             gpu76=0;
             auto77=res76=1;
         }
-        if((auto77 && (force77 || check76)) || (cpu76 && (gpu76 || res76)) || (res76 && cmd!=CMD_VERIFY) ||
+        if((nocache && !auto77) || (gpu76 && cmd!=CMD_CAPTURE && cmd!=CMD_APPEND &&
+            cmd!=CMD_EXPORT && cmd!=CMD_OPTIMIZE && cmd!=CMD_UPDATE) ||
+           (auto77 && (force77 || check76)) || (cpu76 && (gpu76 || res76)) || (res76 && cmd!=CMD_VERIFY) ||
            (gpu76 && cmd==CMD_VERIFY) || (check76 && force77)){
             if(gpu76 && cmd==CMD_VERIFY)fwprintf(stderr,L"Use verify --gpu-verify, --gpu-verify-auto or --gpu-crosscheck.\n");
             fwprintf(stderr,L"Conflicting acceleration flags or invalid GPU verification command.\n");
@@ -4726,6 +4742,7 @@ main(int argc, tchar **argv)
             _putenv_s("WIMLIB_GPU_EXPLORE","1");
         }
         if(res76){
+            _putenv_s("WIMLIB_GPU_CLI_CACHE",auto77 && !nocache?"1":"0");
             _putenv_s("WIMLIB_GPU_VERIFY_CHOOSE",auto77?"1":"0");
             _putenv_s("WIMLIB_GPU_RESIDENT","1");
             _putenv_s("WIMLIB_GPU_CROSSCHECK",check76?"1":"0");

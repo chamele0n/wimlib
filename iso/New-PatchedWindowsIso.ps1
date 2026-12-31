@@ -43,7 +43,7 @@
     OpenCL (default) or CUDA with the optional plugin.
 .PARAMETER V7Verify
     With -WimlibV7Path verify source and candidate WIMs using Auto (default),
-    CPU, Resident or CrossCheck. GPU verification requires V7.9 OpenCL.
+    CPU, Resident or CrossCheck. GPU verification requires V8.0-rc1 OpenCL.
 .PARAMETER PipelineIntegrity
     Overlap integrity table reads and digest jobs. Defaults to enabled.
 .PARAMETER V7ParallelDecode
@@ -148,7 +148,7 @@ param(
     [Parameter(ParameterSetName='Filter')]
     [Parameter(ParameterSetName='Rebuild')]
     [Parameter(ParameterSetName='Folder')]
-    [ValidateNotNullOrEmpty()][string]$WimlibV7Path,
+    [Alias('WimlibPath')][ValidateNotNullOrEmpty()][string]$WimlibV7Path,
 
     [Parameter(ParameterSetName='Patch')]
     [Parameter(ParameterSetName='Filter')]
@@ -194,7 +194,7 @@ param(
     [ValidateRange(0,1024)][int]$ReserveVramGB=0,
     [ValidateRange(1,8)][int]$DecodeThreads=4,
     [ValidateRange(1,8)][int]$VerifyThreads=8,
-    [ValidateSet('Auto','CPU','Resident','CrossCheck')][string]$V7Verify='Auto',
+    [Alias('WimVerify')][ValidateSet('Auto','CPU','Resident','CrossCheck')][string]$V7Verify='Auto',
     [ValidateSet(1,2,4,8)][int]$VerifyQueueDepth=8,
     [ValidateRange(10,90)][int]$VerifyDutyPercent=70,
     [switch]$PipelineIntegrity=$true,

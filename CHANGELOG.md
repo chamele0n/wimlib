@@ -6,6 +6,29 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## 8.0 RC1 — Windows x64 GPU fork
+
+- Fix the MSYS2 CLANG64 build of the verification cache. Use bounded
+  wide-character formatting for all three paths and skip the cache if
+  a path cannot be formatted safely.
+- Add a 24-hour local CLI hint cache for verify --gpu, separate from
+  benchmark profiles. Cache only after successful verification. Support
+  --no-gpu-cache, explicit CPU mode and strict GPU cross-checks.
+- Retry unavailable OpenCL timestamps twice on the affected lane only.
+  Separate recovered and missing readings in diagnostics and benchmark CSV.
+- Respond to five consecutive high NVML readings in Balanced verification.
+  Retain the longer rolling check and independent CPU and memory controls.
+- Add CLI help, fork version identification, -WimlibPath and -WimVerify
+  aliases, build-time packaging with SHA256 and Test-WimRelease.ps1.
+  Test-WimReleaseIso.ps1 checks Windows setup media before VM testing.
+- Extend tests for missing drivers, failed initialization, transient and
+  persistent profiling errors, stale hints and pressure recovery.
+- V7.9 reference on patched Server 2019, three exports per mode, one
+  source verification per mode. Median workflow 123.088 s CPU and
+  91.842 s hybrid. Size difference +55.915 MiB. RC1 results are pending.
+- Local MSVC harnesses passed on Intel OpenCL and simulated PowerShell
+  workflows passed. See RC1.md for pending build, GPU and VM checks.
+
 ## V7.9 — Experimental Windows preview
 
 - Compare concurrent CPU and GPU verification against estimated CPU time

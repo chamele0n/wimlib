@@ -3,10 +3,12 @@
 param(
     [string]$MsysRoot = 'C:\msys64',
     [switch]$InstallPrerequisites,
+    [switch]$Package,
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitOperatingSystem) { throw 'Windows x64 is required.' }
+if ($CheckOnly -and $Package) { throw 'Packaging requires a build.' }
 if ($CheckOnly -and $InstallPrerequisites) { throw 'Choose either -CheckOnly or -InstallPrerequisites.' }
 $bash = Join-Path $MsysRoot 'usr\bin\bash.exe'
 if (!(Test-Path -LiteralPath $bash -PathType Leaf)) {
@@ -32,7 +34,7 @@ try {
     & $bash --login -c $command
     if ($LASTEXITCODE -ne 0) { throw "Build or preflight failed (exit $LASTEXITCODE). If MSYS2 updated core packages, reopen PowerShell and repeat setup." }
     if ($CheckOnly) { return }
-    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v7.9-windows-x86_64-bin'
+    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin'
     $exe=Join-Path $outDir 'wimlib-imagex.exe'
     if (!(Test-Path -LiteralPath $exe) -or !(Get-ChildItem -LiteralPath $outDir -Filter 'libwim*.dll' -File)) {
         throw 'Executable or DLL missing from build output.'
@@ -40,6 +42,16 @@ try {
     & $exe --version
     if ($LASTEXITCODE -ne 0) { throw 'The built executable could not start.' }
     Write-Host "Built $exe"
+    if ($Package) {
+        & "$PSScriptRoot\Test-WimRelease.ps1" -Exe $exe
+        $archive="$outDir-$(Get-Date -Format yyyyMMdd-HHmmss).zip"
+        Copy-Item -LiteralPath "$PSScriptRoot\CHANGELOG.md","$PSScriptRoot\RC1.md","$PSScriptRoot\GPU-START-HERE.md" -Destination $outDir
+        Compress-Archive -LiteralPath $outDir -DestinationPath $archive -CompressionLevel Optimal
+        $sha=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        "$sha  $(Split-Path -Leaf $archive)" | Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII
+        Write-Host "Packaged $archive with SHA256 $sha"
+        Write-Host 'Keep the corresponding source ZIP with the binaries for distribution.'
+    }
     Write-Host 'Keep the output folder together. Run .\Test-WimGpu.ps1 on the GPU PC.'
 }
 finally {

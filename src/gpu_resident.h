@@ -166,7 +166,7 @@ struct resident76 {
     struct verify_meter *meter;
     struct resident76 *parent;
     unsigned duty;
-    unsigned long long decode_ns,hash_ns,copy_ns,missing;
+    unsigned long long decode_ns,hash_ns,copy_ns,missing,recovered;
     cl_kernel decode, digest;
     cl_mem src, dst, desc, ranges, hashes, ok;
     unsigned long long uploaded, downloaded, processed, batches, skipped;
@@ -178,13 +178,13 @@ void resident_close(struct resident76 *g)
     if(g->parent){
         struct resident76 *p=g->parent;
         p->decode_ns+=g->decode_ns;p->hash_ns+=g->hash_ns;p->copy_ns+=g->copy_ns;
-        p->missing+=g->missing;p->batches+=g->batches;p->processed+=g->processed;
+        p->recovered+=g->recovered;p->missing+=g->missing;p->batches+=g->batches;p->processed+=g->processed;
         p->uploaded+=g->uploaded;p->downloaded+=g->downloaded;p->skipped+=g->skipped;
     }else{
     verify_meter_close(g->meter);
     LIVE_SET(LV_DUTY,0);
-    fwprintf(stderr,L"[resident-profile] gpuDecodeNs=%llu gpuHashNs=%llu gpuTransferNs=%llu missing=%llu\n",
-        g->decode_ns,g->hash_ns,g->copy_ns,g->missing);
+    fwprintf(stderr,L"[resident-profile] gpuDecodeNs=%llu gpuHashNs=%llu gpuTransferNs=%llu missing=%llu recovered=%llu\n",
+        g->decode_ns,g->hash_ns,g->copy_ns,g->missing,g->recovered);
     fwprintf(stderr,L"[resident] batches=%llu decoded=%llu uploaded=%llu downloaded=%llu retried=%llu\n",
         g->batches,g->processed,g->uploaded,g->downloaded,g->skipped);
     }
@@ -234,6 +234,14 @@ fail:
     return NULL;
 }
 
+int resident_identity(struct resident76 *g,char *name,char *driver,unsigned n)
+{
+    struct runtime *r=g->r;
+    return !r->clGetDeviceInfo(r->device,CL_DEVICE_NAME,n,name,NULL) &&
+           !r->clGetDeviceInfo(r->device,CL_DRIVER_VERSION,n,driver,NULL);
+}
+int resident_skipped(struct resident76 *g){return g->skipped!=0;}
+void resident_warm(struct resident76 *g){verify_meter_warm(g->meter);}
 struct resident76 *resident_open(void){return resident_lane(NULL);}
 unsigned resident_limit(void)
 {
@@ -300,8 +308,23 @@ done77:
             continue;
         }
         cl_ulong a=0,btime=0;
-        cl_int rc1=r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_START,sizeof(a),&a,NULL);
-        cl_int rc2=r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_END,sizeof(btime),&btime,NULL);
+        cl_int rc1,rc2;
+        /* A completed kernel may still lack driver timestamps. Only wait
+         * on this lane and only on the uncommon profiling error path. */
+        for(unsigned attempt=0;;attempt++){
+            rc1=r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_START,sizeof(a),&a,NULL);
+            rc2=r->clGetEventProfilingInfo(events[i],CL_PROFILING_COMMAND_END,sizeof(btime),&btime,NULL);
+            if(!rc1 && !rc2){
+                if(attempt && btime>=a)g->recovered++;
+                break;
+            }
+            if(status || attempt==2 ||
+               (rc1 && rc1!=CL_PROFILING_INFO_NOT_AVAILABLE) ||
+               (rc2 && rc2!=CL_PROFILING_INFO_NOT_AVAILABLE))break;
+            if(!attempt){
+                if(r->clWaitForEvents(1,&events[i]) || r->clFinish(g->queue))break;
+            }else Sleep(1);
+        }
         if(!status && !rc1 && !rc2 && btime>=a){
             cl_ulong ns=btime-a;
             if(i==3){g->decode_ns+=ns;LIVE_ADD(LV_VDEC,ns);}
