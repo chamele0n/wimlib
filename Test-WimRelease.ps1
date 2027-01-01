@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$WorkRoot=$env:TEMP,
     [switch]$RequireGpu
 )

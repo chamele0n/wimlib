@@ -6,6 +6,41 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## 8.2 servicing script hotfix
+
+- Group mount tests, round trips and ISO servicing under the system drive WimTest folder. Explicit -WorkRoot paths still take precedence.
+
+- Resolve the DISM list entry by source index and match its label against NAME
+  or DISPLAYNAME on that same XML record. Preserve both fields on recapture.
+- Add -MetadataOnly to Test-EditionRoundTrip.ps1 and include the compared
+  values on failure. Standalone errors no longer recommend -ResumeFrom.
+
+## 8.2 - Experimental applied-image servicing
+
+- Add ApplyCapture and VirtualDisk modes to the isolated worker pipeline.
+  Keep Mount as default. Use ordered package application, strict ACL handling,
+  setup metadata checks, ordered merging and final WIM verification.
+- Allow pristine SHA256-checked base VHDX files, fresh differencing children and
+  detached post-servicing checkpoints for trusted resume after capture failure.
+- Schedule GPU and CPU captures separately. Record grants, observed coverage and
+  elapsed costs. Skip a second compression pass by default for recaptured images.
+- Add an update-free single-edition round trip and synthetic capture fixtures.
+  The local fixture uses a stand-in executable. Real Hyper-V, DISM, OpenCL and
+  boot validation are outstanding. No new native compression algorithm.
+
+## 8.1.1 - Mount measurements and servicing diagnostics
+
+- Compare fresh private mounts, optimized mounts, package enumeration and
+  unchanged save or discard without applying updates. Alternate order on repeats.
+- Record edition timings, first-window admission prediction errors, phase costs
+  and demand above 100 percent. Include a summary and automatically package
+  patch logs. Preserve the detailed scheduler and quiet CIM output.
+- Keep Strict as default. Balanced with the fork defers the intermediate
+  standalone worker verification to final verification while retaining hashes,
+  inventory checks and DISM integrity checks. Experimental, use Strict for release.
+- Update ISO report labels and package names. The native codec is unchanged.
+  Local validation uses fixtures. Real servicing and boot tests remain pending.
+
 ## 8.1 - Experimental parallel ISO servicing
 
 - Keep verbose scheduler output focused on edition stage changes, resource

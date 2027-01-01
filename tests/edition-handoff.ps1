@@ -8,7 +8,7 @@ $logRoot="$runRoot\Logs"
 $workParent=$mediaRoot=$scratch=$runRoot
 [void](New-Item -ItemType Directory -Path $logRoot)
 $src="$PSScriptRoot\..\iso"
-foreach($name in 'Build-EditionSet','EditionPolicy','EditionScheduler','Service-Edition'){
+foreach($name in 'Build-EditionSet','EditionMetrics','EditionPolicy','EditionScheduler','Service-Edition'){
     Copy-Item -LiteralPath "$src\$name.ps1" -Destination $runRoot
 }
 $mock={
@@ -43,6 +43,9 @@ $sourceWim="$runRoot\source.txt"
 Set-Content $sourceWim 'fixture'
 $wimPath="$runRoot\combined.txt"
 $packages=@(foreach($i in 1,2){Set-Content "$runRoot\$i.txt" $i;Get-Item "$runRoot\$i.txt"})
+$ServicingMode='OptimizedMount'
+$recapture=$false
+$IntegrityPolicy='Strict'
 $CleanupComponentStore=$false
 $ExpectedRollupBuild=9625
 $BootTrustPolicy='Preserve'

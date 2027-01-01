@@ -33,6 +33,24 @@ function Start-EditionProcess($Request,$Folder){
     return $child
 }
 function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBytes,[long]$Reserve){
+    $hasCapture=[bool]$Requests[0].PSObject.Properties['Capture']
+    if($hasCapture){
+        . "$PSScriptRoot\CaptureQueue.ps1"
+        $state=@{Rates=@{};Since=[Diagnostics.Stopwatch]::StartNew()}
+        $rateFile="$CachePath.captures.csv"
+        if(!$NoProfileCache -and (Test-Path -LiteralPath $rateFile)){
+            try{
+                $rateInfo=Get-Item -LiteralPath $rateFile
+                if($rateInfo.Length -lt 4KB -and $rateInfo.LastWriteTimeUtc -gt [datetime]::UtcNow.AddDays(-30)){
+                    foreach($record in Import-Csv -LiteralPath $rateFile){
+                        if($record.Engine -in 'CPU','GPU' -and [double]$record.Seconds -gt 0 -and [double]$record.Seconds -lt 86400){
+                            $state.Rates[$record.Engine]=[double]$record.Seconds
+                        }
+                    }
+                }
+            }catch{Write-Warning "Ignoring capture history. $_"}
+        }
+    }
     $waiting=New-Object System.Collections.Queue
     $running=@{}
     $done=@{}
@@ -43,6 +61,7 @@ function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBy
     $baseline=$null
     $before=$null
     $latest=0
+    $pendingPrediction=$null
     $window=@()
     $hot=@{CPU=0;RAM=0;GPU=0;Disk=0}
     $lastStart=[datetime]::MinValue
@@ -89,9 +108,12 @@ function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBy
                 $proc.Dispose()
                 $running.Remove($id)
                 Write-Progress -Id (8000+$id) -Activity "Source index $id" -Completed
-                $window=@();$latest=0
+                $window=@();$latest=0;$pendingPrediction=$null
                 try {
-                    if($exitCode -ne 0){throw "Worker exited $exitCode. Review $($item.Path)\stderr.txt"}
+                    if($exitCode -ne 0){
+                        $reason=Get-Content -LiteralPath "$($item.Path)\error.txt" -First 1 -ErrorAction SilentlyContinue
+                        throw "Worker exited $exitCode. $reason Review $($item.Path)\stderr.txt"
+                    }
                     $done[$id]=Read-EditionResult $item.Path $item.Request
                     Write-Step "Source index $id complete. $($done.Count) of $($Requests.Count) ready."
                 } catch {
@@ -120,11 +142,21 @@ function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBy
                         $avg=Get-EditionMean $window
                         if(!$running.Count){$baseline=$avg}
                         $phase=if($latest -and $running.ContainsKey($latest)){Get-EditionStage $running[$latest].Path}else{'steady'}
+                        if($pendingPrediction){
+                            $observed=[ordered]@{Index=$latest;UTC=[datetime]::UtcNow.ToString('o');ObservedStage=$phase}
+                            foreach($k in $Limits.Keys){
+                                $observed["Predicted$k"]=$pendingPrediction[$k]
+                                $observed["Observed$k"]=$avg[$k]
+                                $observed["Error$k"]=[math]::Round($avg[$k]-$pendingPrediction[$k],2)
+                            }
+                            [pscustomobject]$observed|Export-Csv "$logRoot\LaunchAccuracy.csv" -Append -NoTypeInformation -Encoding UTF8
+                            $pendingPrediction=$null
+                        }
                         $learned=@{}
                         foreach($k in $Limits.Keys){
                             $learned[$k]=0.0
-                            # Include later CU and commit costs during an inexpensive export.
-                            foreach($stage in @($history.Keys)){
+                            # Compare like phases and the incoming export, not unrelated peak costs.
+                            foreach($stage in @('exporting',$phase)){
                                 if($history.ContainsKey($stage)){$learned[$k]=[math]::Max($learned[$k],[double]$history[$stage][$k])}
                             }
                             if($running.Count -and $latest){
@@ -157,7 +189,7 @@ function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBy
                             }
                             Write-Verbose "[$(Get-Date -Format HH:mm:ss)] Scheduler | active $($running.Count)/$cap | waiting $($waiting.Count) | $details | $decision"
                         }
-                        [pscustomobject]@{UTC=[datetime]::UtcNow.ToString('o');Active=$running.Count;Waiting=$waiting.Count;Stage=$phase;CPU=$avg.CPU;RAM=$avg.RAM;Disk=$avg.Disk;GPU=$avg.GPU;NextCPU=$prediction.Next.CPU;NextRAM=$prediction.Next.RAM;NextDisk=$prediction.Next.Disk;NextGPU=$prediction.Next.GPU;Blocked=$prediction.Blocked;Admit=$allow} |
+                        [pscustomobject]@{UTC=[datetime]::UtcNow.ToString('o');Active=$running.Count;Waiting=$waiting.Count;Stage=$phase;Decision=$decision;DemandAbove100=[bool](@($prediction.Next.Values|Where-Object {$_ -gt 100}).Count);CPU=$avg.CPU;RAM=$avg.RAM;Disk=$avg.Disk;GPU=$avg.GPU;NextCPU=$prediction.Next.CPU;NextRAM=$prediction.Next.RAM;NextDisk=$prediction.Next.Disk;NextGPU=$prediction.Next.GPU;Blocked=$prediction.Blocked;Admit=$allow} |
                             Export-Csv -LiteralPath "$logRoot\Scheduler.csv" -Append -NoTypeInformation -Encoding UTF8
                         if(!$running.Count -and !$allow){
                             if(!$blockedSince){$blockedSince=[datetime]::UtcNow}
@@ -165,6 +197,10 @@ function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBy
                         }else{$blockedSince=$null}
                     }
                 }
+            }
+            if($hasCapture -and $running.Count){
+                $loadNow=if($adaptive){$sample}else{Get-EditionSample}
+                Update-CaptureQueue $running $state $loadNow
             }
             if($allow){
                 $free=(Get-SpaceInfo $JobsRoot).Free
@@ -178,18 +214,28 @@ function Invoke-EditionQueue($Requests,$JobsRoot,$Limits,$CachePath,[long]$JobBy
                     $path="$JobsRoot\Index-$id\Attempt-$($req.Attempt)"
                     Write-Step "Launching index $id, attempt $($req.Attempt), active $($running.Count+1)/$cap."
                     $spaceHeld=$false
-                    $running[$id]=@{Request=$req;Path=$path;Status='';Process=(Start-EditionProcess $req $path)}
-                    if($adaptive){$before=$avg;$latest=$id;$lastStart=[datetime]::UtcNow;$window=@()}
+                    $running[$id]=@{Request=$req;Path=$path;Status='';Lease=$null;Finished=$false;Process=(Start-EditionProcess $req $path)}
+                    if($adaptive){$pendingPrediction=$prediction.Next;$before=$avg;$latest=$id;$lastStart=[datetime]::UtcNow;$window=@()}
                 }
             }
             Start-Sleep -Seconds 1
         }
     }finally{
+        if($hasCapture -and $running.Count){Set-Content -LiteralPath "$JobsRoot\cancel" -Value 'cancel' -ErrorAction SilentlyContinue}
         # Never detach the source, discard another worker's mount or stop
         # a commit while outstanding workers still own resources.
         foreach($item in $running.Values){$item.Process.WaitForExit();$item.Process.Dispose()}
     }
+    if($failures.Count -and $Requests[0].PSObject.Properties['Standalone'] -and $Requests[0].Standalone){
+        throw "Round trip failed for index $($failures -join ', '). See $JobsRoot for worker logs. Rerun the benchmark after correcting the error."
+    }
     if($failures.Count){throw "Failed source indexes $($failures -join ', '). Completed jobs retained. Use -ResumeFrom '$runRoot'."}
     if($adaptive -and !$NoProfileCache){Save-EditionHistory $CachePath $history}
+    if($hasCapture -and !$NoProfileCache -and $state.Rates.Count){
+        try{
+            $state.Rates.GetEnumerator()|ForEach-Object {[pscustomobject]@{Engine=$_.Key;Seconds=$_.Value}} |
+                Export-Csv -LiteralPath $rateFile -NoTypeInformation
+        }catch{Write-Warning "Capture history unavailable. $_"}
+    }
     return $done
 }

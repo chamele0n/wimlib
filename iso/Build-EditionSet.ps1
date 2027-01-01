@@ -8,7 +8,7 @@ if($ResumeFrom){
     if(!(Test-Path -LiteralPath "$ResumeFrom\Jobs" -PathType Container)){throw 'ResumeFrom must name a previous parallel run directory.'}
 }
 $identity=[ordered]@{
-    Version=1
+    Version=3; Mode=$ServicingMode; Integrity=$IntegrityPolicy; WithFork=[bool]$WimlibV7Path
     Source=(Get-FileHash -LiteralPath $sourceWim).Hash
     Updates=@(foreach($pkg in $packages){(Get-FileHash -LiteralPath $pkg.FullName).Hash})
     Cleanup=[bool]$CleanupComponentStore
@@ -23,7 +23,7 @@ $requests=@(foreach($row in $plan){
         Key=(Get-EditionKey "$fingerprint|$($row.SourceIndex)|$($row.Service)")
         Service=[bool]$row.Service;Packages=@($packages|ForEach-Object FullName)
         Trust=$BootTrustPolicy;Override=[bool]$trustOverride;Revision=[int]$ExpectedRollupBuild
-        Cleanup=[bool]$CleanupComponentStore;Exe=$WimlibV7Path;Attempt=1
+        Cleanup=[bool]$CleanupComponentStore;Exe=$WimlibV7Path;Attempt=1;Mode=$ServicingMode;Integrity=$IntegrityPolicy
     }
 })
 $hostKey=Get-EditionKey "$env:COMPUTERNAME|$env:PROCESSOR_IDENTIFIER|$fingerprint"
@@ -34,6 +34,16 @@ $limits=@{
     Disk=$MaxDiskPercent
 }
 Start-BuildStep "Servicing editions with up to $MaxConcurrentImages workers. Adaptive = $AdaptiveScheduling."
+if($recapture){
+    $hostKey=Get-EditionKey "$hostKey|$CpuCaptureThreads|$V7Threads|$V7Device"
+    foreach($req in $requests){
+        $cfg=@{Engine=$CaptureEngine;Threads=$V7Threads;CpuThreads=$CpuCaptureThreads;MaxGpu=$MaxGpuCaptures;MaxCpu=$MaxCpuCaptures
+            Limits=$limits;Device=$V7Device;Cache=[bool]$EnableBaseCache;CachePath=$BaseCachePath;SizeGB=$VhdMaxSizeGB;SourceHash=$identity.Source
+            Cancel="$jobsRoot\cancel";Root=$jobsRoot;Parent=$PID;Resume=$ResumeFrom}
+        $req|Add-Member NoteProperty Capture $cfg
+        $req.Key=Get-EditionKey "$($req.Key)|$CaptureEngine|$VhdMaxSizeGB|$EnableBaseCache"
+    }
+}
 $completed=Invoke-EditionQueue $requests $jobsRoot $limits "$workParent\Edition-$hostKey.csv" $jobBudget ($SpaceReserveGB*1GB)
 if($completed.Count -ne $plan.Count){throw 'Incomplete edition set.'}
 if(Test-Path -LiteralPath $wimPath){throw 'Expected an empty destination for ordered consolidation.'}

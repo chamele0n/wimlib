@@ -1,6 +1,6 @@
-# Windows x64 GPU fork 8.1
+# Windows x64 GPU fork 8.2
 
-For V8.1 see [parallel ISO servicing](SERVICING.md). For historical context see the [RC1 release checks](RC1.md). The later historical sections
+For V8.2 see [parallel ISO servicing](SERVICING.md). For historical context see the [RC1 release checks](RC1.md). The later historical sections
 record experiments from earlier releases. Use the RC1 sequence below for
 current defaults.
 
@@ -15,7 +15,7 @@ the benchmark scripts. All experimental modes produce normal LZX streams.
 Extract the source ZIP and run Windows PowerShell on the test PC. Existing
 PerfMon registrations can stay. Omit PublishCounters if unregistered.
 
-    Set-Location "$HOME\Desktop\wimlib-v8.1"
+    Set-Location "$HOME\Desktop\wimlib-v8.2"
     .\Build-Windows.ps1
     .\Test-WimRelease.ps1 -RequireGpu
     $case = @{
@@ -76,7 +76,7 @@ coverage and is intended for supported images.
 
 ### Windows commands outside the benchmark
 
-    $exe = ".\wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin\wimlib-imagex.exe"
+    $exe = ".\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe"
     & $exe verify E:\sources\install.wim --gpu
     & $exe verify E:\sources\install.wim --cpu-only
     & $exe export E:\sources\install.wim all .\new-test.wim --recompress --compress=LZX:50 --chunk-size=32768 --gpu --adaptive-workers
@@ -93,7 +93,7 @@ PerfMon categories are unchanged. If they were already registered, skip
 installation. Otherwise run .\WimPerfMon.ps1 -Install once elevated or
 replace PublishCounters below with LiveMetrics for CSV only.
 
-    Set-Location "$HOME\Desktop\wimlib-v8.1"
+    Set-Location "$HOME\Desktop\wimlib-v8.2"
     .\Build-Windows.ps1
     $v78 = @{
         SourceWim='E:\sources\install.wim'
@@ -187,7 +187,7 @@ and I/O settings. The following Windows flags do not launch a benchmark.
 
 ### Windows command line
 
-    $exe = ".\wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin\wimlib-imagex.exe"
+    $exe = ".\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe"
     & $exe verify E:\sources\install.wim --gpu-crosscheck
     & $exe verify E:\sources\install.wim --gpu-verify
     & $exe verify E:\sources\install.wim --gpu-verify-auto
@@ -298,7 +298,7 @@ times and verified bytes before adopting any configuration.
 
 ## Build and smoke test
 
-    Set-Location "$HOME\Desktop\wimlib-v8.1"
+    Set-Location "$HOME\Desktop\wimlib-v8.2"
     .\Build-Windows.ps1
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Short -Layout Compact -FullValidation -CheckLinks -DiscardTestData
     .\Test-WimGpu.ps1 -MiB 16 -Threads 4 -Quality Paired -Layout Compact -FullValidation -CheckLinks -DiscardTestData
@@ -638,7 +638,7 @@ or V6, then test Windows Setup in a disposable VM.
 Run the scripts in iso from elevated Windows PowerShell with ADK Deployment
 Tools and trusted input. Use a new output filename for each run.
 
-    $v7 = "$PWD\wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin\wimlib-imagex.exe"
+    $v7 = "$PWD\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe"
     .\iso\New-CompactWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\V7.iso -WimlibV7Path $v7 -ForceV7Output -Verbose
     .\iso\New-PatchedWindowsIso.ps1 -SourceIso D:\Server.iso -PatchFolder D:\CUs -OutputIso D:\Server-V7.iso -WimlibV7Path $v7 -Verbose
 

@@ -28,17 +28,23 @@ function Invoke-OfflineComponentCleanup {
     return $true
 }
 
+. "$PSScriptRoot\EditionMetrics.ps1"
+$editionClock=[Diagnostics.Stopwatch]::StartNew()
+if($ServicingMode -in 'Mount','OptimizedMount'){
 Start-BuildStep "$label - mounting WIM."
-Mount-WindowsImage -ImagePath $wimPath -Index $index -Path $mountRoot `
+Mount-WindowsImage -Optimize:($ServicingMode -eq 'OptimizedMount') -ImagePath $wimPath -Index $index -Path $mountRoot `
     -CheckIntegrity -ScratchDirectory $scratch -LogPath (Join-Path $indexLog 'Mount.log') |
     Out-Host
 $wimMounted = $true
+Write-EditionTiming 'Mount'
+}
 
 Get-WindowsPackage -Path $mountRoot -ScratchDirectory $scratch `
     -LogPath (Join-Path $indexLog 'Before.log') |
     Select-Object PackageName, PackageState, ReleaseType, InstallTime |
     Export-Csv -LiteralPath (Join-Path $indexLog 'Packages-Before.csv') -NoTypeInformation
 
+Write-EditionTiming 'InventoryBefore'
 for ($i = 0; $i -lt $packages.Count; $i++) {
     $package = $packages[$i]
     $packageLog = Join-Path $indexLog ('{0:D3}-{1}.log' -f ($i + 1), $package.BaseName)
@@ -55,6 +61,7 @@ for ($i = 0; $i -lt $packages.Count; $i++) {
     catch {
         throw "Package $($package.Name) failed on index $index. Review $packageLog. $($_.Exception.Message)"
     }
+    Write-EditionTiming "Package $($package.Name)"
 }
 
 $didClean = $false
@@ -63,6 +70,7 @@ if ($CleanupComponentStore) {
     $currentPackages = @(Get-WindowsPackage -Path $mountRoot -ScratchDirectory $scratch `
         -LogPath (Join-Path $indexLog 'BeforeCleanup.log'))
     $didClean = Invoke-OfflineComponentCleanup $mountRoot $scratch $indexLog $currentPackages
+    Write-EditionTiming 'Cleanup'
     if ($didClean) { $cleanedCount++ }
 }
 
@@ -72,6 +80,7 @@ $inventory = @(Get-WindowsPackage -Path $mountRoot -ScratchDirectory $scratch `
 $inventory | Select-Object PackageName, PackageState, ReleaseType, InstallTime |
     Export-Csv -LiteralPath (Join-Path $indexLog 'Packages-After.csv') -NoTypeInformation
 
+Write-EditionTiming 'InventoryAfter'
 $rollups = @($inventory | Where-Object { $_.PackageName -like 'Package_for_RollupFix~*' })
 $rollups | Select-Object PackageName, PackageState | Format-Table -AutoSize | Out-Host
 
@@ -103,15 +112,20 @@ if ($BootTrustPolicy -ne 'Preserve' -and -not $trustOverride -and (Test-Path -Li
     }
 }
 
-if ($skipPackages -and !$didClean) {
+Write-EditionTiming 'CheckRollupAndTrust'
+if($ServicingMode -in 'VirtualDisk','ApplyCapture'){
+    Write-Step 'Offline package servicing complete.'
+}elseif ($skipPackages -and !$didClean) {
     Start-BuildStep "$label - closing unchanged image."
     Dismount-WindowsImage -Path $mountRoot -Discard -ScratchDirectory $scratch `
         -LogPath (Join-Path $indexLog 'Unchanged.log') | Out-Host
     $wimMounted = $false
+    Write-EditionTiming 'Discard'
 } else {
 Start-BuildStep "$label - committing changes."
 Dismount-WindowsImage -Path $mountRoot -Save -CheckIntegrity `
     -ScratchDirectory $scratch -LogPath (Join-Path $indexLog 'Commit.log') |
     Out-Host
 $wimMounted = $false
+Write-EditionTiming 'Commit'
 }

@@ -36,10 +36,10 @@
 .EXAMPLE
     .\New-PatchedWindowsIso.ps1 -RebuildOnly -CompactWim -SourceIso D:\Patched.iso -OutputIso D:\Compact.iso
 .PARAMETER WimlibV7Path
-    Path to your trusted V8.1 wimlib-imagex.exe. Uses wimlib to export selected
+    Path to your trusted V8.2 wimlib-imagex.exe. Uses wimlib to export selected
     editions before DISM servicing and enables final install.wim
     compaction with experimental GPU LZX. Plain -CompactWim uses DISM.
-    See Logs/WimCompression.csv and V7-export.err in the run directory.
+    See Logs/WimCompression.csv and V8.2-export.err in the run directory.
 .PARAMETER V7Quality
     Short (default), Paired or Legacy. Batch 64, slots 3, queue 8, work 4.
 .PARAMETER V7Threads
@@ -50,7 +50,7 @@
     OpenCL (default) or CUDA with the optional plugin.
 .PARAMETER V7Verify
     With -WimlibV7Path verify source and candidate WIMs using Auto (default),
-    CPU, Resident or CrossCheck. GPU verification requires V8.1 OpenCL.
+    CPU, Resident or CrossCheck. GPU verification requires V8.2 OpenCL.
 .PARAMETER PipelineIntegrity
     Overlap integrity table reads and digest jobs. Defaults to enabled.
 .PARAMETER V7ParallelDecode
@@ -58,7 +58,7 @@
 .PARAMETER V7Device
     GPU device name substring, default 'Auto'.
 .PARAMETER ForceV7Output
-    Use a verified V7 export even when it is equal or larger in size.
+    Use a verified V8.2 export even when it is equal or larger in size.
     Does not bypass validation or overwrite an existing ISO.
 .PARAMETER CompactWim
     Export all retained editions after servicing to a fresh install.wim with
@@ -130,6 +130,19 @@
 
 [CmdletBinding(DefaultParameterSetName='Patch')]
 param(
+    [ValidateSet('GPU','CPU','Auto')][string]$CaptureEngine='Auto',
+    [ValidateRange(1,4)][int]$MaxGpuCaptures=1,
+    [ValidateRange(1,8)][int]$MaxCpuCaptures=1,
+    [ValidateRange(1,64)][int]$CpuCaptureThreads=4,
+    [ValidateRange(16,512)][int]$VhdMaxSizeGB=64,
+    [switch]$EnableBaseCache,
+    [Alias('UseDifferencingDisk')][switch]$Differencing,
+    [string]$BaseCachePath,
+    [switch]$RecompressAfterCapture,
+    [ValidateSet('Mount','OptimizedMount','ApplyCapture','VirtualDisk')][string]$ServicingMode='Mount',
+    [switch]$OptimizeMount,
+    [ValidateSet('Strict','Balanced')][string]$IntegrityPolicy='Strict',
+    [switch]$NoTelemetryZip,
     [Parameter(ParameterSetName='Patch')][switch]$ParallelServicing,
     [Parameter(ParameterSetName='Patch')][switch]$AdaptiveScheduling=$true,
     [Parameter(ParameterSetName='Patch')][ValidateRange(1,16)][int]$MaxConcurrentImages=2,
@@ -305,7 +318,7 @@ param(
     [Parameter(ParameterSetName='Rebuild')]
     [Parameter(ParameterSetName='Folder')]
     [ValidateNotNullOrEmpty()]
-    [string]$WorkRoot = (Join-Path $env:SystemDrive 'IsoServicing'),
+    [string]$WorkRoot = (Join-Path $env:SystemDrive 'WimTest\IsoServicing'),
 
     [Parameter(ParameterSetName='Patch')]
     [Parameter(ParameterSetName='Filter')]
@@ -362,11 +375,20 @@ function Write-Step {
     Write-Host ('[{0:yyyy-MM-dd HH:mm:ss}] {1}' -f (Get-Date), $Message)
 }
 
+function Complete-BuildStep {
+    $seconds=[math]::Round($build.Timer.Elapsed.TotalSeconds,3)
+    Write-Verbose ("Step {0} took {1:N1} seconds." -f $build.Step,$seconds)
+    try{
+        [pscustomobject]@{Step=$build.Step;Task=$build.Task;Seconds=$seconds;EndUTC=[datetime]::UtcNow.ToString('o')} |
+            Export-Csv -LiteralPath "$logRoot\BuildSteps.csv" -Append -NoTypeInformation -Encoding UTF8
+    }catch{Write-Warning "Step timing unavailable. $_"}
+}
 function Start-BuildStep {
     param([string]$Message)
     if ($build.Step) {
-        Write-Verbose ("Step {0} took {1:N1} seconds." -f $build.Step, $build.Timer.Elapsed.TotalSeconds)
+        Complete-BuildStep
     }
+    $build.Task=$Message
     $build.Timer.Restart()
     $build.Step++
     $status = "Step $($build.Step)/$($build.Total) - $Message"
@@ -558,7 +580,7 @@ function Assert-FreeSpace {
 
 function Invoke-V7Process {
     param([string]$Label, [string[]]$Options, [string]$Logs, [switch]$Accelerate)
-    $base = Join-Path $Logs "V7-$Label"
+    $base = Join-Path $Logs "V8.2-$Label"
     $p = [Diagnostics.Process]::new()
     $started = $false
     try {
@@ -629,12 +651,12 @@ function Invoke-V7Process {
         [IO.File]::WriteAllText("$base.out", $stdout.Result)
         $diag = $stderr.Result.Replace([string][char]0,'')
         [IO.File]::WriteAllText("$base.err", $diag)
-        if ($p.ExitCode -ne 0) { throw "V7 $Label failed (exit $($p.ExitCode)). See $base.err" }
+        if ($p.ExitCode -ne 0) { throw "V8.2 $Label failed (exit $($p.ExitCode)). See $base.err" }
         if($Options[0] -eq 'verify'){
             $choice=if($diag -match '\[resident-choice\] mode=(\w+)'){$Matches[1]}else{'CPU'}
             if($V7Verify -eq 'CrossCheck' -and $choice -ne 'crosscheck'){throw "GPU cross-check unconfirmed. See $base.err"}
             if($V7Verify -ne 'CPU' -and $choice -in 'CPU','fallback','unavailable'){
-                Write-Step "V7 $Label finished with CPU verification. See $base.err for details."
+                Write-Step "V8.2 $Label finished with CPU verification. See $base.err for details."
             }
             [pscustomobject]@{Step=$Label;Requested=$V7Verify;Choice=$choice;Seconds=[math]::Round($timer.Elapsed.TotalSeconds,3)} |
                 Export-Csv -LiteralPath (Join-Path $Logs 'WimVerification.csv') -Append -NoTypeInformation -Encoding UTF8
@@ -662,11 +684,11 @@ function Get-V7Coverage {
         $cpu += $c
     }
     if ($bad -or $gpu -ne $completed -or !($gpu+$cpu)) {
-        throw 'Cannot confirm V7 chunk counts. Check the V7 build and V7-export.err.'
+        throw 'Cannot confirm V8.2 chunk counts. Check the V8.2 build and V8.2-export.err.'
     }
     $mode = if (!$gpu) { 'Fallback' } elseif ($cpu) { 'Hybrid' } else { 'GPU' }
     if ($mode -ne 'GPU' -or $Diagnostics -match 'CPU fallback|OpenCL op=|failed=1') {
-        Write-Warning "V7 execution $mode. Review V7-export.err for fallback or OpenCL errors."
+        Write-Warning "V8.2 execution $mode. Review V8.2-export.err for fallback or OpenCL errors."
     }
     [pscustomobject]@{ Mode=$mode; GPU=$gpu; CPU=$cpu }
 }
@@ -682,11 +704,11 @@ function Compress-StagedWim {
         BeforeBytes=$beforeBytes; CandidateBytes=$null; Selected=$false
     }
     if ($WimlibV7Path) {
-        Start-BuildStep "Recompressing all retained indexes with V8.1 $V7Quality ($V7Threads threads)."
+        Start-BuildStep "Recompressing all retained indexes with V8.2 $V7Quality ($V7Threads threads)."
         $result = Invoke-V7Process export @('export',$Wim,'all',$candidate,'--recompress',
             '--compress=LZX:50','--chunk-size=32768',"--threads=$V7Threads",'--include-integrity') $Logs -Accelerate
         $coverage = Get-V7Coverage $result.Diagnostics
-        $stats.Engine = 'wimlib-V7'
+        $stats.Engine = 'wimlib-V8.2'
         $stats.Layout=$V7Layout
         $stats.Adaptive=$policy.Enabled
         $stats.ProfileName=$policy.Profile
@@ -700,11 +722,11 @@ function Compress-StagedWim {
         $stats.GpuChunks = $coverage.GPU
         $stats.CpuFallbackChunks = $coverage.CPU
         $stats.ExportSeconds = [math]::Round($result.Seconds,3)
-        Write-Step "V7 $($coverage.Mode) - GPU chunks $($coverage.GPU), CPU fallback chunks $($coverage.CPU)."
+        Write-Step "V8.2 $($coverage.Mode) - GPU chunks $($coverage.GPU), CPU fallback chunks $($coverage.CPU)."
         Start-BuildStep 'Verifying the exported WIM with wimlib and checking indexes with DISM.'
         $check = Invoke-V7Process verify @('verify',$candidate) $Logs
         $stats.VerifySeconds = [math]::Round($check.Seconds,3)
-        Write-Step "V7 verification took $($stats.VerifySeconds) seconds."
+        Write-Step "V8.2 verification took $($stats.VerifySeconds) seconds."
     }
     else {
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -729,7 +751,7 @@ function Compress-StagedWim {
     $afterBytes = (Get-Item -LiteralPath $candidate).Length
     if ($afterBytes -le 0) { throw 'Empty WIM export.' }
     if($WimlibV7Path -and $policy.Enabled){
-        Save-WimSamples $result.Diagnostics $Logs 'V7-export' $script:runCache ($coverage.Mode -eq 'GPU' -and $stats.Backend -eq $V7Backend)
+        Save-WimSamples $result.Diagnostics $Logs 'V8.2-export' $script:runCache ($coverage.Mode -eq 'GPU' -and $stats.Backend -eq $V7Backend)
     }
     $stats.CandidateBytes = $afterBytes
     $stats.Selected = ($afterBytes -lt $beforeBytes) -or ($WimlibV7Path -and $ForceV7Output)
@@ -836,6 +858,19 @@ if (-not [Environment]::Is64BitProcess) {
 
 Import-Module Dism -ErrorAction Stop
 Import-Module Storage -ErrorAction Stop
+. "$PSScriptRoot\EditionMetrics.ps1"
+if($OptimizeMount -and $PSBoundParameters.ContainsKey('ServicingMode')){throw 'Select one servicing mode.'}
+$recapture=$ServicingMode -in 'ApplyCapture','VirtualDisk'
+if($Differencing){$EnableBaseCache=$true}
+if(($EnableBaseCache -or $BaseCachePath) -and $ServicingMode -ne 'VirtualDisk'){throw 'Base caching requires VirtualDisk.'}
+if($BaseCachePath -and !$EnableBaseCache){throw 'Use -EnableBaseCache for a custom cache directory.'}
+if($recapture){
+    if(!$ParallelServicing -or !$WimlibV7Path){throw 'Recapture requires -ParallelServicing and -WimlibPath. Use -MaxConcurrentImages 1 for one worker.'}
+    if($V7Backend -ne 'OpenCL'){throw 'Recapture supports OpenCL or CPU only.'}
+    if($ServicingMode -eq 'VirtualDisk'){Import-Module Hyper-V -ErrorAction Stop}
+}
+if($OptimizeMount){$ServicingMode='OptimizedMount'}
+if($IntegrityPolicy -eq 'Balanced' -and (!$ParallelServicing -or !$WimlibV7Path)){throw 'Balanced requires parallel servicing with the fork for final verification.'}
 if(!$ParallelServicing -and ($PSBoundParameters.Keys -match '^(AdaptiveScheduling|MaxConcurrentImages|MaxDiskPercent|ObservationSeconds|EditionRetries|ResumeFrom)$')){
     throw 'Edition scheduling options require -ParallelServicing.'
 }
@@ -844,7 +879,7 @@ if($ParallelServicing -and $PSVersionTable.PSEdition -ne 'Desktop'){throw 'Use W
 if ($WimlibV7Path) {
     . "$PSScriptRoot\..\WimAdaptive.ps1"
     if($V7Backend -eq 'CUDA'){
-        if($PSBoundParameters.ContainsKey('V7Verify') -and $V7Verify -ne 'CPU'){throw 'V7 GPU verification requires OpenCL.'}
+        if($PSBoundParameters.ContainsKey('V7Verify') -and $V7Verify -ne 'CPU'){throw 'V8.2 GPU verification requires OpenCL.'}
         $V7Verify='CPU'
     }
     $policy=New-WimPolicy $PSBoundParameters $V7Threads $V7Device $V7Backend
@@ -854,18 +889,18 @@ if ($WimlibV7Path) {
         if(!$PSBoundParameters.ContainsKey('V7Layout') -and $V7Quality -eq 'Short'){$V7Layout=$policy.Layout}
         if(!$PSBoundParameters.ContainsKey('V7ParallelDecode')){$V7ParallelDecode=$true}
     }
-    if ($PSBoundParameters.ContainsKey('CompactWim') -and !$CompactWim) { throw 'V7 requires compaction.' }
+    if ($PSBoundParameters.ContainsKey('CompactWim') -and !$CompactWim) { throw 'V8.2 requires compaction.' }
     if($V7Layout -in 'Tile','Adaptive' -and $V7Quality -ne 'Short'){throw 'Tile requires Short quality.'}
     $V7Layout=@{Compact='Compact';Dense='Dense';Tile='Tile';Adaptive='Adaptive'}[$V7Layout]
     $CompactWim = $true
     $v7File = Get-Item -LiteralPath $WimlibV7Path -ErrorAction Stop
-    if ($v7File -isnot [IO.FileInfo] -or $v7File.Extension -ne '.exe') { throw 'Specify the V8.1 executable file.' }
+    if ($v7File -isnot [IO.FileInfo] -or $v7File.Extension -ne '.exe') { throw 'Specify the V8.2 executable file.' }
     $WimlibV7Path = $v7File.FullName
     $V7Quality = @{Short='Short'; Paired='Paired'; Legacy='Legacy'}[$V7Quality]
 }
 elseif ($Adaptive -or $Profile -ne 'Manual'){throw 'Adaptive ISO export requires -WimlibV7Path.'}
 elseif ($PSBoundParameters.Keys -match '^(V7Quality|V7Device|V7Threads|V7Layout|V7Backend|V7ParallelDecode|V7Verify|VerifyQueueDepth|VerifyDutyPercent|PipelineIntegrity|ForceV7Output)$') {
-    throw 'V7 options require -WimlibV7Path.'
+    throw 'V8.2 options require -WimlibV7Path.'
 }
 
 $skipPackages = $IndexOnly -or $RebuildOnly
@@ -971,7 +1006,7 @@ try {
         Start-Transcript -Path (Join-Path $logRoot 'Run.log') | Out-Null
         $transcriptStarted = $true
         if ($WimlibV7Path) {
-            Write-Step "V7 executable: $WimlibV7Path. Device filter: $V7Device. Batch 64, slots 3, queue 8, work 4."
+            Write-Step "V8.2 executable: $WimlibV7Path. Device filter: $V7Device. Batch 64, slots 3, queue 8, work 4."
             $null = Invoke-V7Process version @('--version') $logRoot
         }
 
@@ -1023,7 +1058,7 @@ try {
         return
     }
     if($WimlibV7Path){
-        Write-Step "Verifying the source WIM with V8.1 ($V7Verify)."
+        Write-Step "Verifying the source WIM with V8.2 ($V7Verify)."
         $null=Invoke-V7Process source-verify @('verify',$sourceWim) $logRoot
     }
     if (!$efiOverride -and !(Test-Path -LiteralPath (Join-Path $isoRoot $efiRelative) -PathType Leaf)) {
@@ -1046,6 +1081,25 @@ try {
     $copyOptions = @('/E','/XJ','/COPY:DAT','/DCOPY:DAT','/A-:R','/R:2','/W:2','/NP')
     if ($ParallelServicing) {
         $jobBudget=(Get-Item -LiteralPath $sourceWim).Length+2L*$packageBytes+4GB
+        if($recapture){
+            $drive=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($workParent))
+            if($drive.DriveFormat -ne 'NTFS' -or $drive.DriveType -ne 'Fixed'){throw 'Recapture requires local fixed NTFS storage.'}
+            [long]$largest=0
+            foreach($row in $plan){
+                $details=Get-WindowsImage -ImagePath $sourceWim -Index $row.SourceIndex
+                $largest=[math]::Max($largest,[long]$details.ImageSize)
+            }
+            $expanded=$largest+2L*$packageBytes+6GB
+            if($ServicingMode -eq 'VirtualDisk' -and $VhdMaxSizeGB*1GB -lt $expanded){throw 'Increase -VhdMaxSizeGB for expanded image and updates.'}
+            $jobBudget+=$expanded
+            if($EnableBaseCache){
+                if(!$BaseCachePath){$BaseCachePath=Join-Path $workParent 'Bases'}
+                $BaseCachePath=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BaseCachePath)
+                [void](New-Item -ItemType Directory -Path $BaseCachePath -Force)
+                Assert-FreeSpace (Get-SpaceInfo $BaseCachePath) ($plan.Count*($largest+2GB)) ($SpaceReserveGB*1GB)
+                if((Get-SpaceInfo $BaseCachePath).Id -eq (Get-SpaceInfo $workParent).Id){$jobBudget+=$largest+2GB}
+            }
+        }
         $extra=$plan.Count*$jobBudget+([math]::Min($plan.Count,$MaxConcurrentImages)*4GB)
         Test-BuildSpace (Get-SpaceInfo $workParent) (Get-SpaceInfo $outputParent) $sourceBytes $packageBytes $selected.Count ($SpaceReserveGB*1GB) -Compact:$CompactWim -ExtraWork $extra
     }
@@ -1061,7 +1115,8 @@ try {
     if ($CleanupComponentStore) { $build.Total += $selected.Count }
     if ($ParallelServicing) {
         $build.Total=9+$plan.Count
-        if($WimlibV7Path){$build.Total+=2}elseif($CompactWim){$build.Total+=$plan.Count}
+        if($recapture -and !$RecompressAfterCapture){$build.Total++}
+        elseif($WimlibV7Path){$build.Total+=2}elseif($CompactWim){$build.Total+=$plan.Count}
     }
     Write-Verbose "Planned $($build.Total) steps for $($plan.Count) retained images and $($selected.Count) images to service."
     Start-BuildStep "Copying $isoRoot to the working directory."
@@ -1088,7 +1143,7 @@ try {
                 $selection = Invoke-V7Process "select-$($row.SourceIndex)" @(
                     'export',$sourceWim,"$($row.SourceIndex)",$wimPath,'--check'
                 ) $logRoot
-                Write-Step ('V7 index export took {0:N3} seconds.' -f $selection.Seconds)
+                Write-Step ('V8.2 index export took {0:N3} seconds.' -f $selection.Seconds)
             }
             else {
                 Export-WindowsImage -SourceImagePath $sourceWim -SourceIndex $row.SourceIndex `
@@ -1141,7 +1196,10 @@ try {
     $mediaTrust = Join-Path $mediaRoot 'efi\microsoft\boot\boot.stl'
     $trustCandidate = Resolve-MediaTrust $BootTrustPolicy $trustCandidate $mediaTrust $skipPackages
 
-    if ($CompactWim) {
+    if($recapture -and !$RecompressAfterCapture){
+        Start-BuildStep 'Verifying consolidated WIM without a second compression pass.'
+        $null=Invoke-V7Process verify @('verify',$wimPath) $logRoot
+    }elseif ($CompactWim) {
         Compress-StagedWim $wimPath $plan $scratch $logRoot ($SpaceReserveGB * 1GB)
     }
     Start-BuildStep 'Checking the committed WIM index list.'
@@ -1246,7 +1304,7 @@ try {
     [IO.File]::Move($partialIso, $output)
     $succeeded = $true
     $isoHash | Format-List | Out-Host
-    Write-Verbose ("Step {0} took {1:N1} seconds." -f $build.Step, $build.Timer.Elapsed.TotalSeconds)
+    Complete-BuildStep
     Write-Step ("Completed {0} steps in {1}." -f $build.Step, $elapsed.Elapsed.ToString('hh\:mm\:ss'))
     Write-Step "Created $output"
     Write-Step ('ISO size: {0:N2} GB' -f ($size / 1GB))
@@ -1281,6 +1339,10 @@ finally {
             foreach($row in $plan){
                 $owned=$completed[[int]$row.SourceIndex].Folder
                 if($owned.StartsWith($jobsRoot+'\',[StringComparison]::OrdinalIgnoreCase)){
+                    if($ServicingMode -eq 'VirtualDisk' -and (Test-Path -LiteralPath "$owned\edition.vhdx")){
+                        $ownedDisk=Get-VHD -Path "$owned\edition.vhdx" -ErrorAction SilentlyContinue
+                        if($ownedDisk -and !$ownedDisk.Attached){Remove-Item -LiteralPath "$owned\edition.vhdx" -Force -ErrorAction Continue}
+                    }
                     Remove-Item -LiteralPath (Join-Path $owned 'install.wim') -Force -ErrorAction Continue
                 }
             }
@@ -1296,5 +1358,8 @@ finally {
         if (Test-Path -LiteralPath $partialIso -PathType Leaf) {
             Write-Warning "Unpublished ISO retained for diagnosis: $partialIso"
         }
+    }
+    if($PSCmdlet.ParameterSetName -eq 'Patch'){
+        try{Save-EditionReport}catch{Write-Warning "Could not finalize telemetry. Original logs retained. $_"}
     }
 }
