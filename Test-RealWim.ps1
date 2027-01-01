@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceWim,
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$V6Exe,
     [ValidateSet('Paired','Short','Legacy')][string[]]$Quality=@('Short'),
     [switch]$Adaptive,
@@ -201,7 +201,7 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V8.2 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V8.3 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($PublishCounters){
@@ -242,7 +242,7 @@ if($AutoVerify -and !$NoProfileCache -and $env:LOCALAPPDATA -and ($VerifyOnly -o
         $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
             Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
         if(!$adapters.Count){throw 'No adapter identity'}
-        $key="V8.2|$env:PROCESSOR_IDENTIFIER|$($adapters -join ',')|$Device|$($src.FullName)|$($src.Length)|$($src.LastWriteTimeUtc.Ticks)|$VerifyOnly|$Index|$Quality|$Layout|$GpuRank|$GpuParse|$VerifyThreads|$VerifyBatch|$VerifyQueueDepth|$VerifyDutyPercent|$ResidentLimitKiB|$ParallelDecode|$AdaptiveVerify|$OverlapVerify|$DisableNvml|$Profile|$MaxGpuPercent|$PipelineIntegrity|$((Get-Item -LiteralPath $v7).LastWriteTimeUtc.Ticks)"
+        $key="V8.3|$env:PROCESSOR_IDENTIFIER|$($adapters -join ',')|$Device|$($src.FullName)|$($src.Length)|$($src.LastWriteTimeUtc.Ticks)|$VerifyOnly|$Index|$Quality|$Layout|$GpuRank|$GpuParse|$VerifyThreads|$VerifyBatch|$VerifyQueueDepth|$VerifyDutyPercent|$ResidentLimitKiB|$ParallelDecode|$AdaptiveVerify|$OverlapVerify|$DisableNvml|$Profile|$MaxGpuPercent|$PipelineIntegrity|$((Get-Item -LiteralPath $v7).LastWriteTimeUtc.Ticks)"
         $key+="|$Threads|$BatchChunks|$QueueDepth|$WorkChunks|$MaxRamPercent|$MaxVramPercent|$MaxCpuPercent|$GpuHighSamples|$HighSamples|$($v7)"
         foreach($role in 'Source','Output'){
             $hash=[Security.Cryptography.SHA256]::Create()
@@ -382,7 +382,7 @@ function Invoke-WimTestStep([string]$Label,[string[]]$Options,[ValidateNotNullOr
             if($snapshots.Count){
                 $snapshots | Export-Csv -LiteralPath "$root\Live.csv" -Append -NoTypeInformation -Encoding UTF8
                 if($session74){Write-Host "PerfMon $Label published $($session74.Samples) samples."}
-            }else{Write-Warning "No native observations for $Label. Check the V8.2 build."}
+            }else{Write-Warning "No native observations for $Label. Check the V8.3 build."}
             if($session74 -and $session74.Error){Write-Warning "Counter write failed. $($session74.Error)"}
         }
         if ($p.ExitCode -ne 0){throw "$Label failed with exit $($p.ExitCode). See $root\$Label.err"}

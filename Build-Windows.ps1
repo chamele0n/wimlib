@@ -15,7 +15,7 @@ if (!(Test-Path -LiteralPath $bash -PathType Leaf)) {
     throw "MSYS2 not found at $MsysRoot. Install from https://www.msys2.org/ or provide -MsysRoot."
 }
 if ($PSScriptRoot -match '\s' -or $PSScriptRoot -notmatch '^[A-Za-z]:\\') {
-    throw 'Extract to a local folder without spaces, for example C:\Dev\wimlib.'
+    throw 'Extract to a local folder without spaces, for example C:\WimTest\wimlib.'
 }
 foreach ($item in 'bootstrap','tools\windows-build.sh','src\lzx_gpu.c','include\CL\cl.h') {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $item) -PathType Leaf)) {
@@ -34,7 +34,7 @@ try {
     & $bash --login -c $command
     if ($LASTEXITCODE -ne 0) { throw "Build or preflight failed (exit $LASTEXITCODE). If MSYS2 updated core packages, reopen PowerShell and repeat setup." }
     if ($CheckOnly) { return }
-    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin'
+    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin'
     $exe=Join-Path $outDir 'wimlib-imagex.exe'
     if (!(Test-Path -LiteralPath $exe) -or !(Get-ChildItem -LiteralPath $outDir -Filter 'libwim*.dll' -File)) {
         throw 'Executable or DLL missing from build output.'

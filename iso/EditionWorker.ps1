@@ -12,7 +12,13 @@ function Write-Step([string]$Message){
 }
 function Start-BuildStep([string]$Message){
     Write-Step $Message
-    Set-Content -LiteralPath "$runRoot\stage.txt" -Value $Message -Encoding UTF8
+    $stagePath="$runRoot\stage.txt"
+    try {
+        [IO.File]::WriteAllText("$stagePath.new",$Message,[Text.Encoding]::UTF8)
+        if([IO.File]::Exists($stagePath)){
+            [IO.File]::Replace("$stagePath.new",$stagePath,"$stagePath.previous")
+        }else{[IO.File]::Move("$stagePath.new",$stagePath)}
+    } catch [IO.IOException] { Write-Warning "Stage display delayed. $($_.Exception.Message)" }
 }
 try {
     . "$PSScriptRoot\EditionMetrics.ps1"

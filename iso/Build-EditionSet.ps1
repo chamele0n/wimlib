@@ -37,11 +37,11 @@ Start-BuildStep "Servicing editions with up to $MaxConcurrentImages workers. Ada
 if($recapture){
     $hostKey=Get-EditionKey "$hostKey|$CpuCaptureThreads|$V7Threads|$V7Device"
     foreach($req in $requests){
-        $cfg=@{Engine=$CaptureEngine;Threads=$V7Threads;CpuThreads=$CpuCaptureThreads;MaxGpu=$MaxGpuCaptures;MaxCpu=$MaxCpuCaptures
+        $cfg=@{Readers=$CaptureReaders;ApplyWorkers=$ApplyWorkers;Engine=$CaptureEngine;Threads=$V7Threads;CpuThreads=$CpuCaptureThreads;MaxGpu=$MaxGpuCaptures;MaxCpu=$MaxCpuCaptures
             Limits=$limits;Device=$V7Device;Cache=[bool]$EnableBaseCache;CachePath=$BaseCachePath;SizeGB=$VhdMaxSizeGB;SourceHash=$identity.Source
             Cancel="$jobsRoot\cancel";Root=$jobsRoot;Parent=$PID;Resume=$ResumeFrom}
         $req|Add-Member NoteProperty Capture $cfg
-        $req.Key=Get-EditionKey "$($req.Key)|$CaptureEngine|$VhdMaxSizeGB|$EnableBaseCache"
+        $req.Key=Get-EditionKey "$($req.Key)|$CaptureEngine|$CaptureReaders|$ApplyWorkers|$VhdMaxSizeGB|$EnableBaseCache"
     }
 }
 $completed=Invoke-EditionQueue $requests $jobsRoot $limits "$workParent\Edition-$hostKey.csv" $jobBudget ($SpaceReserveGB*1GB)

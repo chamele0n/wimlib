@@ -1,0 +1,198 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Included by write.c. Only the caller advances the list, updates the blob
+ * table, runs progress callbacks or submits compression chunks.
+ */
+#include "lzx_gpu.h"
+#include <stdio.h>
+#include <wchar.h>
+
+#define CAP83_MAX 16
+#define CAP83_BYTES (64u << 20)
+struct capture83_slot {
+	PTP_WORK work;
+	struct blob_descriptor *blob;
+	u8 *data;
+	u8 digest[SHA1_HASH_SIZE];
+	u64 read_ns, hash_ns;
+	int status;
+};
+
+static unsigned capture83_limit(void)
+{
+	const char *s = getenv("WIMLIB_CAPTURE_READERS");
+	unsigned long n = s ? strtoul(s, NULL, 10) : 0;
+	return n <= CAP83_MAX ? n : 0;
+}
+
+static bool capture83_enabled(struct list_head *list, struct write_blobs_ctx *ctx)
+{
+	struct blob_descriptor *b;
+	bool found = false;
+	if (!capture83_limit() || !ctx->blob_table || !ctx->compressor ||
+	    (ctx->write_resource_flags & (WRITE_RESOURCE_FLAG_SOLID |
+	     WRITE_RESOURCE_FLAG_PIPABLE | WRITE_RESOURCE_FLAG_SEND_DONE_WITH_FILE)))
+		return false;
+	list_for_each_entry(b, list, write_blobs_list) {
+		if (b->blob_location == BLOB_IN_WIM)
+			return false; /* Keep grouped resource reads. */
+		if (b->blob_location == BLOB_IN_WINDOWS_FILE && b->unhashed)
+			found = true;
+	}
+	return found;
+}
+
+static void CALLBACK capture83_task(PTP_CALLBACK_INSTANCE instance, void *arg,
+				    PTP_WORK work)
+{
+	struct capture83_slot *s = arg;
+	u64 t = wgpu_now();
+	(void)instance;
+	(void)work;
+	s->status = read_blob_into_buf(s->blob, s->data);
+	s->read_ns = wgpu_now() - t;
+	if (!s->status) {
+		t = wgpu_now();
+		sha1(s->data, s->blob->size, s->digest);
+		s->hash_ns = wgpu_now() - t;
+	}
+}
+
+/* GetSystemTimes counts idle time in kernel time. */
+static int capture83_cpu(u64 *last_total, u64 *last_idle)
+{
+	FILETIME idle, kernel, user;
+	ULARGE_INTEGER i, k, u;
+	if (!GetSystemTimes(&idle, &kernel, &user))
+		return -1;
+	memcpy(&i, &idle, sizeof(i));
+	memcpy(&k, &kernel, sizeof(k));
+	memcpy(&u, &user, sizeof(u));
+	u64 total = k.QuadPart + u.QuadPart;
+	u64 interval = total - *last_total, rest = i.QuadPart - *last_idle;
+	*last_total = total;
+	*last_idle = i.QuadPart;
+	return interval && rest <= interval ? (int)(100 * (interval - rest) / interval) : -1;
+}
+
+static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
+			  const struct read_blob_callbacks *cbs)
+{
+	struct capture83_slot q[CAP83_MAX] = {0};
+	struct list_head *cur = list->next;
+	unsigned limit = capture83_limit(), depth = min(limit, 4u);
+	unsigned head = 0, count = 0, high = 0, low = 0, peak = 0;
+	u64 bytes = 0, buffered = 0, reads = 0, hashes = 0, waits = 0;
+	u64 files = 0, skipped = 0, serial = 0, peak_bytes = 0;
+	u64 tick = wgpu_now(), window_wait = 0;
+	int ret = 0;
+	u64 last_total = 0, last_idle = 0;
+	unsigned hot = 0;
+	capture83_cpu(&last_total, &last_idle);
+
+	while (cur != list || count) {
+		while (cur != list && count < depth) {
+			struct blob_descriptor *b = list_entry(cur, struct blob_descriptor,
+							      write_blobs_list);
+			struct capture83_slot *s = &q[(head + count) % CAP83_MAX];
+			if (!b->unhashed || b->blob_location != BLOB_IN_WINDOWS_FILE ||
+			    !win83_can_buffer(b->windows_file) || b->size > (8u << 20) ||
+			    b->size + bytes > CAP83_BYTES)
+				break;
+			if (!s->work)
+				s->work = CreateThreadpoolWork(capture83_task, s, NULL);
+			if (!s->work || !(s->data = MALLOC(b->size)))
+				break;
+			s->blob = b;
+			bytes += b->size;
+			peak_bytes = max(peak_bytes, bytes);
+			cur = cur->next;
+			count++;
+			peak = max(peak, count);
+			SubmitThreadpoolWork(s->work);
+		}
+		if (!count) {
+			/* A barrier for special streams, large data and allocation failure. */
+			struct blob_descriptor *b = list_entry(cur, struct blob_descriptor,
+							      write_blobs_list);
+			cur = cur->next;
+			serial++;
+			ret = read_blob_with_sha1(b, cbs, false);
+			if (ret == BEGIN_BLOB_STATUS_SKIP_BLOB)
+				ret = 0;
+			if (ret)
+				break;
+			continue;
+		}
+
+		struct capture83_slot *s = &q[head];
+		struct blob_descriptor *b = s->blob;
+		u64 start = wgpu_now();
+		WaitForThreadpoolWorkCallbacks(s->work, FALSE);
+		u64 wait = wgpu_now() - start;
+		waits += wait;
+		window_wait += wait;
+		if ((ret = s->status))
+			break;
+		files++;
+		reads += s->read_ns;
+		hashes += s->hash_ns;
+		bytes -= b->size;
+		buffered += b->size;
+		b->corrupted = 0;
+		ctx->prepared_hash = s->digest;
+		ret = write_blob_begin_read(b, ctx);
+		ctx->prepared_hash = NULL;
+		if (ret == BEGIN_BLOB_STATUS_SKIP_BLOB) {
+			/* begin_read may already have freed b. */
+			skipped++;
+			ret = 0;
+		} else if (!ret) {
+			ret = write_blob_process_chunk(b, 0, s->data, b->size, ctx);
+			if (!ret && b->unhashed)
+				copy_hash(b->hash, s->digest);
+			ret = write_blob_end_read(b, ret, ctx);
+		}
+		FREE(s->data);
+		s->data = NULL;
+		if (ret)
+			break;
+		head = (head + 1) % CAP83_MAX;
+		count--;
+
+		u64 now = wgpu_now();
+		if (now - tick >= 1000000000ULL) {
+			MEMORYSTATUSEX m = { .dwLength = sizeof(m) };
+			BOOL valid = GlobalMemoryStatusEx(&m);
+			int cpu = capture83_cpu(&last_total, &last_idle);
+			hot = cpu >= 90 ? hot + 1 : 0;
+			high = valid && m.dwMemoryLoad >= 75 ? high + 1 : 0;
+			low = valid && cpu >= 0 && cpu < 85 && m.dwMemoryLoad < 70 &&
+				window_wait > (now - tick) / 20 ? low + 1 : 0;
+			unsigned before = depth;
+			if (high >= 3 || hot >= 3) {
+				depth = max(1u, depth / 2);
+				high = hot = 0;
+			} else if (low >= 2) {
+				depth = min(limit, depth + 2);
+				low = 0;
+			}
+			if (before != depth)
+				fwprintf(stderr, L"[capture83] depth=%u cpu=%d ram=%lu\n",
+					 depth, cpu, (unsigned long)m.dwMemoryLoad);
+			tick = now;
+			window_wait = 0;
+		}
+	}
+	for (unsigned i = 0; i < CAP83_MAX; i++) {
+		if (q[i].work) {
+			WaitForThreadpoolWorkCallbacks(q[i].work, TRUE);
+			CloseThreadpoolWork(q[i].work);
+		}
+		FREE(q[i].data);
+	}
+	fwprintf(stderr, L"[capture83] files=%llu bytes=%llu skipped=%llu serial=%llu "
+		 L"peak=%u peakBytes=%llu readWorkerNs=%llu hashWorkerNs=%llu "
+		 L"orderedReadWaitNs=%llu status=%d\n", files, buffered, skipped,
+		 serial, peak, peak_bytes, reads, hashes, waits, ret);
+	return ret;
+}

@@ -95,6 +95,12 @@ struct windows_file {
 	wchar_t path[0];
 };
 
+bool
+win83_can_buffer(const struct windows_file *file)
+{
+	return !file->is_encrypted && !file->snapshot;
+}
+
 /* Allocate a structure to describe the location of a data stream by path.  */
 static struct windows_file *
 alloc_windows_file(const wchar_t *path, size_t path_nchars,

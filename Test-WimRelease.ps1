@@ -1,13 +1,16 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$WorkRoot=$env:TEMP,
+    [switch]$TestQueues,
     [switch]$RequireGpu
 )
 $ErrorActionPreference='Stop'
 $Exe=(Get-Item -LiteralPath $Exe).FullName
-$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim81-'+[guid]::NewGuid().ToString('N')))).FullName
+if($TestQueues -and !$PSBoundParameters.ContainsKey('WorkRoot')){$WorkRoot="$env:SystemDrive\WimTest\Release"}
+[void](New-Item -ItemType Directory -Force -Path $WorkRoot)
+$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim83-'+[guid]::NewGuid().ToString('N')))).FullName
 Write-Host "Smoke test data and logs in $root"
 function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFailure) {
     $start=New-Object System.Diagnostics.ProcessStartInfo
@@ -18,7 +21,14 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
     $start.RedirectStandardError=$true
     $start.RedirectStandardOutput=$true
     foreach($k in @($start.EnvironmentVariables.Keys)){
-        if($k -like 'WIMLIB_GPU*'){$start.EnvironmentVariables.Remove($k)}
+        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_CAPTURE_READERS','WIMLIB_APPLY_WORKERS'){$start.EnvironmentVariables.Remove($k)}
+    }
+    if($TestQueues -and $Name -like '*-capture'){$start.EnvironmentVariables['WIMLIB_CAPTURE_READERS']='8'}
+    if($TestQueues -and $Name -like '*-apply'){
+        $start.EnvironmentVariables['WIMLIB_APPLY_WORKERS']='4'
+        $start.EnvironmentVariables['WIMLIB_GPU_PARALLEL_DECODE']='1'
+        $start.EnvironmentVariables['WIMLIB_GPU_DECODERS']='4'
+        $start.EnvironmentVariables['WIMLIB_GPU_DECODE_BATCH']='64'
     }
     if($Name -notlike 'hardware-*'){$start.EnvironmentVariables['WIMLIB_GPU_DISABLE_OPENCL']='1'}
     $proc=[Diagnostics.Process]::Start($start)
@@ -26,7 +36,7 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
         $out=$proc.StandardOutput.ReadToEndAsync()
         $err=$proc.StandardError.ReadToEndAsync()
         if(!$proc.WaitForExit(120000)){$proc.Kill();throw "$Name timed out"}
-        $text=$err.Result
+        $text=$err.Result.Replace([string][char]0,'')
         [IO.File]::WriteAllText("$root\$Name.err",$text)
         [IO.File]::WriteAllText("$root\$Name.out",$out.Result)
         if($proc.ExitCode -lt 0 -or ($proc.ExitCode -ne 0) -ne $ExpectFailure.IsPresent){
@@ -36,6 +46,12 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
         if($Name -in 'fallback-capture','fallback-verify','unsupported-check' -and $text -notmatch 'OpenCL disabled'){throw "$Name did not exercise the disabled runtime"}
         if($Name -eq 'hardware-check' -and $text -notmatch 'streams=[1-9]\d* verified=[1-9]\d* crosscheck=1 failed=0'){throw 'No confirmed GPU coverage'}
         if($Name -eq 'hardware-capture' -and $text -notmatch 'completed chunks=[1-9]'){throw 'No confirmed GPU compression'}
+        if($TestQueues -and $Name -like '*-capture' -and $text -notmatch '\[capture83\] files=[1-9]\d* .*skipped=[1-9]\d* .*peak=[2-9]'){
+            throw "Missing queued capture or duplicate skip in $root\$Name.err"
+        }
+        if($TestQueues -and $Name -like '*-apply' -and ($text -notmatch 'asyncWrites=[1-9]' -or $text -notmatch 'phase=2 queued=[1-9]')){
+            throw "Missing apply work in $root\$Name.err"
+        }
         Write-Host "Passed $Name"
     } finally {$proc.Dispose()}
 }
@@ -47,6 +63,16 @@ for($i=0;$i -lt 128;$i++){
     for($j=1;$j -lt 8;$j++){[Array]::Copy($data,0,$data,($j*8192),8192)}
     [IO.File]::WriteAllBytes("$($source.FullName)\$i.bin",$data)
 }
+if($TestQueues){
+    Copy-Item "$root\source\1.bin" "$root\source\duplicate.bin"
+    [void](New-Item -ItemType Directory -Path "$root\source\nested\empty")
+    [void](New-Item -ItemType HardLink -Path "$root\source\nested\link.bin" -Target "$root\source\0.bin")
+    Set-Content -LiteralPath "$root\source\nested\link.bin" -Stream probe -Value 'ADS83' -Encoding ASCII -NoNewline
+    [IO.File]::WriteAllBytes("$root\source\empty.bin",[byte[]]@())
+    $big=New-Object byte[] (1MB+17)
+    $rng.NextBytes($big)
+    [IO.File]::WriteAllBytes("$root\source\nested\large.bin",$big)
+}
 $cases=@('cpu','fallback')
 if($RequireGpu){$cases+='hardware'}
 foreach($mode in $cases){
@@ -57,6 +83,16 @@ foreach($mode in $cases){
     }
     Invoke-ReleaseCase "$mode-verify" @('verify',"$mode.wim",$flag)
     Invoke-ReleaseCase "$mode-apply" @('apply',"$mode.wim",'1',"out-$mode")
+    if($TestQueues){
+        $dest="$root\out-$mode"
+        if(!(Test-Path "$dest\nested\empty" -PathType Container)){throw "Missing empty directory"}
+        if((Get-Content -LiteralPath "$dest\nested\link.bin" -Stream probe -Raw) -cne 'ADS83'){throw "Missing stream"}
+        foreach($leaf in 'link.bin','large.bin'){
+            if((Get-FileHash "$root\source\nested\$leaf").Hash -ne (Get-FileHash "$dest\nested\$leaf").Hash){throw "$mode mismatch $leaf"}
+        }
+        Set-Content -LiteralPath "$dest\nested\link.bin" -Stream linktest -Value 'linked' -Encoding ASCII -NoNewline
+        if((Get-Content -LiteralPath "$dest\0.bin" -Stream linktest -Raw) -cne 'linked'){throw "Hard link lost"}
+    }
     foreach($file in Get-ChildItem -LiteralPath $source.FullName -File){
         if((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath "$root\out-$mode\$($file.Name)").Hash){throw "$mode mismatch $file"}
     }

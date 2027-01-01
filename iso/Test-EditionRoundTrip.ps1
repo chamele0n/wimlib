@@ -6,8 +6,10 @@ param(
     [Parameter(Mandatory)][string]$SourceWim,
     [ValidateRange(1,65535)][int]$Index=2,
     [ValidateSet('ApplyCapture','VirtualDisk')][string]$Mode='ApplyCapture',
-    [string]$Exe="$PSScriptRoot\..\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\..\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$WorkRoot="$env:SystemDrive\WimTest\RoundTrip",
+    [ValidateRange(0,16)][int]$CaptureReaders=0,
+    [ValidateRange(0,8)][int]$ApplyWorkers=0,
     [ValidateSet('Auto','CPU','GPU')][string]$CaptureEngine='Auto',
     [switch]$MetadataOnly,
     [switch]$EnableBaseCache,
@@ -58,7 +60,7 @@ if($MetadataOnly){
     return
 }
 $hash=(Get-FileHash -LiteralPath $src.FullName).Hash
-$cfg=@{Engine=$CaptureEngine;Threads=$Threads;CpuThreads=$Threads;MaxCpu=1;MaxGpu=1;Limits=$limits;Device='Auto';Cache=[bool]$EnableBaseCache
+$cfg=@{Readers=$CaptureReaders;ApplyWorkers=$ApplyWorkers;Engine=$CaptureEngine;Threads=$Threads;CpuThreads=$Threads;MaxCpu=1;MaxGpu=1;Limits=$limits;Device='Auto';Cache=[bool]$EnableBaseCache
     CachePath="$work\Bases";SizeGB=$VhdMaxSizeGB;SourceHash=$hash;Cancel="$jobs\cancel";Parent=$PID;Resume=$null}
 $request=[pscustomobject]@{Source=$src.FullName;SourceIndex=$Index;Name=$sourceName;Standalone=$true;Key="test-$hash";Service=$false;Packages=@()
     Trust='Preserve';Override=$false;Revision=0;Cleanup=$false;Exe=$binary.FullName;Attempt=1;Mode=$Mode;Integrity='Strict';Capture=$cfg}
@@ -67,4 +69,11 @@ $watch.Stop()
 $folder=$results[$Index].Folder
 Import-Csv -LiteralPath "$folder\Logs\Timings.csv"|Format-Table Operation,Seconds
 Import-Csv -LiteralPath "$folder\Logs\Capture.csv"|Format-Table
+foreach($op in 'Apply','Capture'){
+    $log=Join-Path $folder "Logs\$op.err"
+    if(Test-Path -LiteralPath $log){
+        Select-String -LiteralPath $log -Pattern '\[(apply83|capture83)\]|pipelineNs=|dedupNs=' |
+            ForEach-Object { Write-Host $_.Line }
+    }
+}
 Write-Host "Total including source hash and queue $($watch.Elapsed). Retained $folder\install.wim"

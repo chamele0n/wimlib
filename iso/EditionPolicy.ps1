@@ -46,7 +46,13 @@ function Get-EditionProjection($Load,$Baseline,$Learned,$Limits,[int]$Active){
     [pscustomobject]@{Allow=(!$blocked.Count);Blocked=($blocked -join '+');Next=$next;Cost=$cost}
 }
 function Get-EditionStatus([string]$Path){
-    $line=Get-Content -LiteralPath "$Path\stage.txt" -ErrorAction SilentlyContinue -Tail 1
+    try {
+        $stream=[IO.File]::Open("$Path\stage.txt",'Open','Read',[IO.FileShare]'ReadWrite, Delete')
+        try {
+            $reader=[IO.StreamReader]::new($stream)
+            try { $line=$reader.ReadLine() } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch [IO.IOException] { return 'starting' }
     if(!$line){return 'starting'}
     return $line
 }

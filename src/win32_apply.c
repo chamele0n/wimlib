@@ -44,11 +44,16 @@
 #include "wimlib/wof.h"
 #include "wimlib/xattr.h"
 #include "wimlib/xml.h"
+#include "gpu_io.h"
+#include "lzx_gpu.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 struct win32_apply_ctx {
 
 	/* Extract flags, the pointer to the WIMStruct, etc.  */
 	struct apply_ctx common;
+	struct write83_queue *writes;
 
 	/* WIMBoot information, only filled in if WIMLIB_EXTRACT_FLAG_WIMBOOT
 	 * was provided  */
@@ -2392,6 +2397,8 @@ pwrite_to_handle(HANDLE h, const void *data, size_t size, u64 offset)
 	return 0;
 }
 
+#include "apply_writes.h"
+
 /* Called when the next chunk of a blob has been read for extraction */
 static int
 win32_extract_chunk(const struct blob_descriptor *blob, u64 offset,
@@ -2404,6 +2411,11 @@ win32_extract_chunk(const struct blob_descriptor *blob, u64 offset,
 	size_t len;
 	unsigned i;
 	int ret;
+
+	if (ctx->writes && ctx->num_open_handles == 1 &&
+	    !ctx->any_sparse_streams && !ctx->data_buffer_ptr &&
+	    blob->size >= (256u << 10) && size <= sizeof(ctx->writes->slot[0].buffer))
+		return write83_submit(ctx->writes, ctx->open_handles[0], chunk, size, offset);
 
 	/*
 	 * For sparse streams, only write nonzero regions.  This lets the
@@ -2704,6 +2716,8 @@ win32_end_extract_blob(struct blob_descriptor *blob, int status, void *_ctx)
 	struct win32_apply_ctx *ctx = _ctx;
 	int ret;
 	const struct wim_dentry *dentry;
+
+	status = write83_drain(ctx->writes, status);
 
 	/* Extend sparse streams to their final size. */
 	if (ctx->any_sparse_streams && !status) {
@@ -3211,6 +3225,8 @@ apply_metadata(struct list_head *dentry_list, struct win32_apply_ctx *ctx)
 	return 0;
 }
 
+#include "apply_queue.h"
+
 /* Issue warnings about problems during the extraction for which warnings were
  * not already issued (due to the high number of potential warnings if we issued
  * them per-file).  */
@@ -3274,6 +3290,13 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 	int ret;
 	struct win32_apply_ctx *ctx = (struct win32_apply_ctx *)_ctx;
 	u64 dentry_count;
+	const char *setting = getenv("WIMLIB_APPLY_WORKERS");
+	unsigned workers = setting ? strtoul(setting, NULL, 10) : 0;
+	bool trace = wgpu_metrics_enabled() || workers;
+	u64 t = wgpu_now();
+	ctx->writes = NULL;
+	if (workers > APPLY83_MAX)
+		workers = 0;
 
 	ret = prepare_target(dentry_list, ctx);
 	if (ret)
@@ -3294,11 +3317,19 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 	if (ret)
 		goto out;
 
-	ret = create_directories(dentry_list, ctx);
+	t = wgpu_now();
+	ret = apply83_phase_run(dentry_list, ctx, workers, DIR83);
+	if (trace)
+		fwprintf(stderr, L"[apply83] directoriesNs=%llu status=%d\n",
+			 wgpu_now() - t, ret);
 	if (ret)
 		goto out;
 
-	ret = create_nondirectories(dentry_list, ctx);
+	t = wgpu_now();
+	ret = apply83_phase_run(dentry_list, ctx, workers, FILE83);
+	if (trace)
+		fwprintf(stderr, L"[apply83] filesNs=%llu status=%d\n",
+			 wgpu_now() - t, ret);
 	if (ret)
 		goto out;
 
@@ -3312,7 +3343,26 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 		.end_blob	= win32_end_extract_blob,
 		.ctx		= ctx,
 	};
+	if (workers > 1 && !(ctx->common.extract_flags & (WIMLIB_EXTRACT_FLAG_WIMBOOT | COMPACT_FLAGS)))
+		ctx->writes = CALLOC(1, sizeof(*ctx->writes));
+	t = wgpu_now();
+	if (trace)
+		wgpu_io_begin();
 	ret = extract_blob_list(&ctx->common, &cbs);
+	ret = write83_drain(ctx->writes, ret);
+	if (trace) {
+		wgpu_io_end();
+		fwprintf(stderr, L"[apply83] dataNs=%llu asyncWrites=%llu writeWaitNs=%llu status=%d\n",
+			 wgpu_now() - t, ctx->writes ? ctx->writes->submitted : 0ULL,
+			 ctx->writes ? ctx->writes->wait_ns : 0ULL, ret);
+	}
+	if (ctx->writes) {
+		for (unsigned i = 0; i < 4; i++)
+			if (ctx->writes->slot[i].work)
+				CloseThreadpoolWork(ctx->writes->slot[i].work);
+		FREE(ctx->writes);
+		ctx->writes = NULL;
+	}
 	if (ret)
 		goto out;
 
@@ -3320,7 +3370,11 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 	if (ret)
 		goto out;
 
-	ret = apply_metadata(dentry_list, ctx);
+	t = wgpu_now();
+	ret = apply83_phase_run(dentry_list, ctx, workers, META83);
+	if (trace)
+		fwprintf(stderr, L"[apply83] metadataNs=%llu status=%d\n",
+			 wgpu_now() - t, ret);
 	if (ret)
 		goto out;
 

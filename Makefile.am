@@ -169,7 +169,7 @@ endif
 
 if WINDOWS_NATIVE_BUILD
 libwim_la_SOURCES += src/adaptive.c src/live.h src/adaptive.h src/adaptive_policy.h \
-                     src/lzx_gpu.c src/lzx_gpu.h src/gpu_resident.h src/integrity_group.h src/verify_resident.h src/verify_hint.h src/gpu_io.h src/wimboot.c			\
+                     src/lzx_gpu.c src/lzx_gpu.h src/gpu_resident.h src/integrity_group.h src/verify_resident.h src/verify_hint.h src/gpu_io.h src/capture_queue.h src/apply_queue.h src/apply_writes.h src/wimboot.c			\
 		     src/win32_common.c			\
 		     src/win32_apply.c			\
 		     src/win32_capture.c		\

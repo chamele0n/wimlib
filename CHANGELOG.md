@@ -6,6 +6,22 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## 8.3 - Experimental Windows capture and apply queues
+
+- Add opt-in concurrent file reads and hashing, ordered deduplication and
+  reuse of buffered file data for CPU or OpenCL compression. Bound queued
+  payloads at 64 MiB per capture. Adapt admission to sustained resource load.
+- Add opt-in parallel Windows apply with dependency barriers, private worker
+  contexts, parallel LZX decoding and asynchronous writes for large streams.
+  Report file creation, metadata and data timings separately.
+- Expose -CaptureReaders and -ApplyWorkers on round trips and applied-image
+  ISO builds. Both default to zero. Keep verification and strict ACL checks.
+- Avoid a scheduler/worker stage.txt sharing violation seen in the handoff
+  fixture. Publish progress via a temporary file and replacement.
+- Add -TestQueues to Test-WimRelease.ps1. Five PowerShell fixtures and an
+  isolated Windows queue harness passed locally. Full CLANG64 build, real
+  NTFS round trips, GPU timing, servicing and boot validation are pending.
+
 ## 8.2 servicing script hotfix
 
 - Group mount tests, round trips and ISO servicing under the system drive WimTest folder. Explicit -WorkRoot paths still take precedence.

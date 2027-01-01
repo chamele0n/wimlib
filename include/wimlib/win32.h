@@ -12,6 +12,7 @@
 struct blob_descriptor;
 struct consume_chunk_callback;
 struct windows_file;
+bool win83_can_buffer(const struct windows_file *file);
 
 struct windows_file *
 clone_windows_file(const struct windows_file *file);

@@ -13,10 +13,19 @@ function Invoke-ImageTool([string]$Name,[string[]]$Options){
         '"'+$_+'"'
     }) -join ' '
     foreach($k in @($si.EnvironmentVariables.Keys)){
-        if($k -like 'WIMLIB_GPU*'){$si.EnvironmentVariables.Remove($k)}
+        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_APPLY_WORKERS','WIMLIB_CAPTURE_READERS'){$si.EnvironmentVariables.Remove($k)}
     }
     $si.EnvironmentVariables['WIMLIB_GPU_METRICS']='1'
     $si.EnvironmentVariables['WIMLIB_GPU_DEVICE']=$cfg.Device
+    if($Name -eq 'Capture' -and $cfg.Readers){
+        $si.EnvironmentVariables['WIMLIB_CAPTURE_READERS']="$($cfg.Readers)"
+    }
+    if($Name -eq 'Apply' -and $cfg.ApplyWorkers){
+        $si.EnvironmentVariables['WIMLIB_APPLY_WORKERS']="$($cfg.ApplyWorkers)"
+        $si.EnvironmentVariables['WIMLIB_GPU_PARALLEL_DECODE']='1'
+        $si.EnvironmentVariables['WIMLIB_GPU_DECODERS']="$($cfg.ApplyWorkers)"
+        $si.EnvironmentVariables['WIMLIB_GPU_DECODE_BATCH']='64'
+    }
     try {
         if(!$p.Start()){throw "Could not start $Name"}
         $stdout=$p.StandardOutput.ReadToEndAsync()
@@ -101,6 +110,7 @@ function Expand-EditionTree($Tree){
 }
 function Get-PristineParent {
     $base=Join-Path $cfg.CachePath "base-v1-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"
+    if($cfg.ApplyWorkers){$base=Join-Path $cfg.CachePath "base-v83-$($cfg.ApplyWorkers)-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"}
     $lock=[IO.File]::Open("$base.lock",'OpenOrCreate','ReadWrite','None')
     try {
         if(!(Test-Path -LiteralPath $base)){

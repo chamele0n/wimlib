@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Iso,
-    [string]$Exe="$PSScriptRoot\..\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\..\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe",
     [int]$ExpectedIndexes=0,
     [switch]$CrossCheck
 )

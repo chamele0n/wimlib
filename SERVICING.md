@@ -1,4 +1,4 @@
-# V8.2 parallel ISO servicing preview
+# V8.3 parallel ISO servicing preview
 
 Use elevated 64-bit Windows PowerShell 5.1, local NTFS scratch storage and the
 Windows ADK Deployment Tools (Oscdimg). Keep the iso folder and WimAdaptive.ps1
@@ -42,7 +42,7 @@ including inventory to identify deferred work. Neither trial builds an ISO.
 
 Extract the complete source tree. With the existing MSYS2 CLANG64 setup run
 
-    Set-Location "$HOME\Desktop\wimlib-v8.2"
+    Set-Location "$HOME\Desktop\wimlib-v8.3"
     .\Build-Windows.ps1 -Package
     .\Test-WimRelease.ps1 -RequireGpu
     .\tests\edition-scheduler.ps1
@@ -51,7 +51,54 @@ Extract the complete source tree. With the existing MSYS2 CLANG64 setup run
 The scheduler test deliberately prints worker failure and missing-counter
 warnings. The handoff test starts two PowerShell processes using text fixtures.
 
-## V8.2 preflight without installing updates
+## V8.3 queue comparison
+
+Use fresh output on a trusted local NTFS volume. After building, run these
+in elevated 64-bit Windows PowerShell. Use the same unmodified source as
+the previous benchmark. No patches or ISO creation are required.
+
+    .\Test-WimRelease.ps1 -RequireGpu -TestQueues
+    $quick = @{
+        SourceWim = 'E:\sources\install.wim'
+        Index = 2
+        CaptureEngine = 'GPU'
+        Threads = 20
+        WorkRoot = 'C:\WimTest\RoundTrip'
+    }
+    .\iso\Test-EditionRoundTrip.ps1 @quick -Mode ApplyCapture -CaptureReaders 8 -ApplyWorkers 4
+
+For a control, omit both numeric options. For attribution, run with just one
+option. Repeat with -Mode VirtualDisk without a base cache to include apply.
+Use -CaptureEngine CPU in the splat to test CPU compression independently.
+Each run retains a tree or VHDX and WIM. Avoid simultaneous benchmarks.
+
+Both options are experimental and also available on New-PatchedWindowsIso
+for ApplyCapture and VirtualDisk. Use a quiescent source and an empty target.
+Zero selects the existing path. Native child environment equivalents are
+WIMLIB_CAPTURE_READERS and WIMLIB_APPLY_WORKERS. The PowerShell worker also
+enables parallel LZX decode for the apply child when ApplyWorkers is nonzero.
+GPU acceleration stays in capture. Apply uses CPU and filesystem workers.
+
+- CaptureReaders (1-16) caps concurrent read/hash requests per capture.
+  Start at up to four. Grow by two after two one-second windows with over
+  5% ordered read wait, CPU below 85% and RAM below 70%. Halve after three
+  consecutive readings at 75% RAM or 90% CPU. Sample at ordered completions.
+  Up to 64 MiB of queued input per capture, excluding compressor memory.
+  Streams over 8 MiB, EFS, snapshots and allocation failures use normal
+  reads. No new queue for solid, pipable or mixed WIM inputs. Compression
+  can still reread incompressible streams when rewriting them uncompressed.
+- ApplyWorkers (2-8) caps creation and metadata jobs per batch. Keep hard
+  links, explicit short-name creation, reparse points and encrypted entries
+  ordered. Serialize siblings during creation and apply directory metadata
+  in reverse order. Up to four copied writes can overlap decoding for
+  ordinary single-target streams of at least 256 KiB. Drain before close.
+- Inspect Logs\Apply.err and Logs\Capture.err for [apply83] and [capture83].
+  Worker timings are sums. Compare Timings.csv wall times and orderedReadWaitNs.
+  dedupNs now covers the coordinator lookup plus any serial prehash work.
+  A smaller dedupNs alone does not prove a faster build. Check actual queue
+  coverage, WIM verification, edition identity and boot before deployment.
+
+## V8.3 preflight without installing updates
 
 After building, use a mounted source ISO or a local original WIM. Confirm
 the source index. Run one trial at a time. These retain the applied tree or
@@ -91,7 +138,7 @@ for other media. Leave component cleanup off for this test.
         WorkRoot = 'C:\WimTest\IsoServicing'
         KeepIndex = 2,4
         ExpectedRollupBuild = 9625
-        WimlibPath = "$PWD\wimlib-1.14.5-gpu-v8.2-windows-x86_64-bin\wimlib-imagex.exe"
+        WimlibPath = "$PWD\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe"
         V7Threads = 20
         ForceV7Output = $true
         NoProfileCache = $true

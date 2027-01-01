@@ -32,6 +32,9 @@
 #  include <sys/file.h>
 #endif
 
+#ifdef _WIN32
+#include "wimlib/win32_common.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -340,6 +343,7 @@ do_write_blobs_progress(struct write_blobs_progress_data *progress_data,
 }
 
 struct write_blobs_ctx {
+	const u8 *prepared_hash; /* Valid only during ordered admission. */
 	/* File descriptor to which the blobs are being written.  */
 	struct filedes *out_fd;
 
@@ -702,7 +706,16 @@ write_blob_begin_read(struct blob_descriptor *blob, void *_ctx)
 		struct blob_descriptor *new_blob;
 
 		unsigned long long dedup_tick=wgpu_io_start();
-        ret = hash_unhashed_blob(blob, ctx->blob_table, &new_blob);
+        if (ctx->prepared_hash) {
+			/* The digest and the back reference share storage. */
+			struct blob_descriptor **ptr = retrieve_pointer_to_unhashed_blob(blob);
+			struct wim_inode *inode = blob->back_inode;
+			copy_hash(blob->hash, ctx->prepared_hash);
+			new_blob = after_blob_hashed(blob, ptr, ctx->blob_table, inode);
+			ret = 0;
+		} else {
+			ret = hash_unhashed_blob(blob, ctx->blob_table, &new_blob);
+		}
         wgpu_io_stop(4,dedup_tick);
 		if (ret)
 			return ret;
@@ -1107,6 +1120,10 @@ write_blob_end_read(struct blob_descriptor *blob, int status, void *_ctx)
 	}
 	return status;
 }
+
+#ifdef _WIN32
+#include "capture_queue.h"
+#endif
 
 /*
  * Compute statistics about a list of blobs that will be written.
@@ -1618,6 +1635,11 @@ write_blob_list(struct list_head *blob_list,
 
     wgpu_io_begin();
     io_started=true;
+#ifdef _WIN32
+    if (capture83_enabled(blob_list, &ctx))
+        ret = capture83_read(blob_list, &ctx, &cbs);
+    else
+#endif
     ret = read_blob_list(blob_list,
 			     offsetof(struct blob_descriptor, write_blobs_list),
 			     &cbs,
