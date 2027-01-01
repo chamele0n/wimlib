@@ -1,9 +1,9 @@
 # wimlib GPU fork for Windows
 
-Windows GPU fork **8.0 RC1** source based on wimlib 1.14.5. Windows users can opt into
+Windows GPU fork **8.1** source based on wimlib 1.14.5. Windows users can opt into
 OpenCL with `export --gpu` for 32 KiB LZX compression and `verify --gpu`
 for automatic CPU or hybrid verification. CPU operation remains available
-without a GPU. See the [release checklist](RC1.md), [benchmark guide](GPU-START-HERE.md)
+without a GPU. See [parallel ISO servicing](SERVICING.md), the [RC1 checklist](RC1.md), [benchmark guide](GPU-START-HERE.md)
 and [fork changelog](CHANGELOG.md).
 
 # Upstream introduction

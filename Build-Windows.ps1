@@ -34,7 +34,7 @@ try {
     & $bash --login -c $command
     if ($LASTEXITCODE -ne 0) { throw "Build or preflight failed (exit $LASTEXITCODE). If MSYS2 updated core packages, reopen PowerShell and repeat setup." }
     if ($CheckOnly) { return }
-    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin'
+    $outDir=Join-Path $PSScriptRoot 'wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin'
     $exe=Join-Path $outDir 'wimlib-imagex.exe'
     if (!(Test-Path -LiteralPath $exe) -or !(Get-ChildItem -LiteralPath $outDir -Filter 'libwim*.dll' -File)) {
         throw 'Executable or DLL missing from build output.'
@@ -46,6 +46,9 @@ try {
         & "$PSScriptRoot\Test-WimRelease.ps1" -Exe $exe
         $archive="$outDir-$(Get-Date -Format yyyyMMdd-HHmmss).zip"
         Copy-Item -LiteralPath "$PSScriptRoot\CHANGELOG.md","$PSScriptRoot\RC1.md","$PSScriptRoot\GPU-START-HERE.md" -Destination $outDir
+        Copy-Item -LiteralPath "$PSScriptRoot\SERVICING.md","$PSScriptRoot\WimAdaptive.ps1" -Destination $outDir
+        [void](New-Item -ItemType Directory -Path "$outDir\iso" -Force)
+        Copy-Item -Path "$PSScriptRoot\iso\*.ps1" -Destination "$outDir\iso" -Force
         Compress-Archive -LiteralPath $outDir -DestinationPath $archive -CompressionLevel Optimal
         $sha=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
         "$sha  $(Split-Path -Leaf $archive)" | Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII

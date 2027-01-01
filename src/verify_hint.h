@@ -55,7 +55,7 @@ static int hint_load(struct verify_hint *h,const wchar_t *file,struct resident76
     }
     /* MinGW can map swprintf to the legacy unsized CRT function.
      * _snwprintf may omit the terminator at capacity. Reject truncation. */
-    int len=_snwprintf(dir,MAX_PATH,L"%ls\\wimlib-8-rc1",base);
+    int len=_snwprintf(dir,MAX_PATH,L"%ls\\wimlib-8-1",base);
     if(len<0 || len>=MAX_PATH)return 0;
     if(!CreateDirectoryW(dir,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS)return 0;
     if(GetFileAttributesW(dir)&FILE_ATTRIBUTE_REPARSE_POINT)return 0;

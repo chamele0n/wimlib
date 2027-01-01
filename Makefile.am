@@ -17,7 +17,7 @@ AM_CFLAGS	= -std=gnu99 $(PLATFORM_CFLAGS) -fno-common	\
 
 AM_LDFLAGS	= $(PLATFORM_LDFLAGS)
 
-EXTRA_DIST	= RC1.md CHANGELOG.md GPU-START-HERE.md Test-WimRelease.ps1 iso/Test-WimReleaseIso.ps1 tests/verify-hint.c tests/integrity-pipeline.c tests/verify-scheduler.c tests/verify-pressure.c tests/gpu-resident.c README.md README.WINDOWS.md NEWS.md		\
+EXTRA_DIST	= SERVICING.md WimAdaptive.ps1 iso/New-PatchedWindowsIso.ps1 iso/New-CompactWindowsIso.ps1 iso/Build-EditionSet.ps1 iso/EditionPolicy.ps1 iso/EditionScheduler.ps1 iso/EditionWorker.ps1 iso/Service-Edition.ps1 tests/edition-scheduler.ps1 tests/edition-handoff.ps1 RC1.md CHANGELOG.md GPU-START-HERE.md Test-WimRelease.ps1 iso/Test-WimReleaseIso.ps1 tests/verify-hint.c tests/integrity-pipeline.c tests/verify-scheduler.c tests/verify-pressure.c tests/gpu-resident.c README.md README.WINDOWS.md NEWS.md		\
 		  COPYING COPYING.GPLv3	COPYING.LGPL		\
 		  examples					\
 		  tools/get-version-number.sh tools/windows-build.sh

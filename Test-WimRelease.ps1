@@ -1,13 +1,13 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$WorkRoot=$env:TEMP,
     [switch]$RequireGpu
 )
 $ErrorActionPreference='Stop'
 $Exe=(Get-Item -LiteralPath $Exe).FullName
-$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('WimRC1-'+[guid]::NewGuid().ToString('N')))).FullName
+$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim81-'+[guid]::NewGuid().ToString('N')))).FullName
 Write-Host "Smoke test data and logs in $root"
 function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFailure) {
     $start=New-Object System.Diagnostics.ProcessStartInfo

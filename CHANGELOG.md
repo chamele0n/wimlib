@@ -6,6 +6,24 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## 8.1 - Experimental parallel ISO servicing
+
+- Keep verbose scheduler output focused on edition stage changes, resource
+  limits, admission decisions and 30-second summaries. Suppress repetitive
+  CIM query traces and retain the full sampling cadence in Scheduler.csv.
+
+- Add opt-in parallel servicing for retained editions with private WIMs, mounts,
+  scratch space, logs and Windows PowerShell processes. Keep sequential builds
+  as the default. Both paths share package and component cleanup logic.
+- Predict admission from host CPU, physical RAM, disk and GPU samples, measured
+  job costs and optional history. Limit concurrency and retry failures serially.
+- Validate completed editions and package inventories, resume trusted checkpoints
+  and consolidate in planned index order before final compression and ISO checks.
+- Include the ISO scripts and [servicing guide](SERVICING.md) in Windows packages.
+  The compressor and DISM servicing engine are unchanged.
+- Local checks use simulated jobs and separate Windows PowerShell workers with
+  mock servicing. Real concurrent DISM, VM boot and timing remain unverified.
+
 ## 8.0 RC1 — Windows x64 GPU fork
 
 - Fix the MSYS2 CLANG64 build of the verification cache. Use bounded

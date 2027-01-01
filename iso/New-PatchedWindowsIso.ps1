@@ -19,6 +19,13 @@
     Robocopy output and additional diagnostic details.
 .EXAMPLE
     .\New-PatchedWindowsIso.ps1 -RebuildOnly -SourceIso D:\Patched.iso -OutputIso D:\Smaller.iso -CleanupComponentStore -CompactWim
+.PARAMETER ParallelServicing
+    Patch each edition in a private WIM, then merge in source order.
+    Keep the iso scripts together. See SERVICING.md before testing.
+.PARAMETER AdaptiveScheduling
+    Sample the host before launching each job. Defaults on in parallel mode.
+.PARAMETER ResumeFrom
+    Trusted previous run directory containing completed edition jobs.
 .PARAMETER CleanupComponentStore
     Run offline DISM /StartComponentCleanup without /ResetBase. Patch mode
     cleans only serviced editions after packages are applied. RebuildOnly and
@@ -29,7 +36,7 @@
 .EXAMPLE
     .\New-PatchedWindowsIso.ps1 -RebuildOnly -CompactWim -SourceIso D:\Patched.iso -OutputIso D:\Compact.iso
 .PARAMETER WimlibV7Path
-    Path to your trusted V7 wimlib-imagex.exe. Uses V7 to export selected
+    Path to your trusted V8.1 wimlib-imagex.exe. Uses wimlib to export selected
     editions before DISM servicing and enables final install.wim
     compaction with experimental GPU LZX. Plain -CompactWim uses DISM.
     See Logs/WimCompression.csv and V7-export.err in the run directory.
@@ -43,7 +50,7 @@
     OpenCL (default) or CUDA with the optional plugin.
 .PARAMETER V7Verify
     With -WimlibV7Path verify source and candidate WIMs using Auto (default),
-    CPU, Resident or CrossCheck. GPU verification requires V8.0-rc1 OpenCL.
+    CPU, Resident or CrossCheck. GPU verification requires V8.1 OpenCL.
 .PARAMETER PipelineIntegrity
     Overlap integrity table reads and digest jobs. Defaults to enabled.
 .PARAMETER V7ParallelDecode
@@ -123,6 +130,13 @@
 
 [CmdletBinding(DefaultParameterSetName='Patch')]
 param(
+    [Parameter(ParameterSetName='Patch')][switch]$ParallelServicing,
+    [Parameter(ParameterSetName='Patch')][switch]$AdaptiveScheduling=$true,
+    [Parameter(ParameterSetName='Patch')][ValidateRange(1,16)][int]$MaxConcurrentImages=2,
+    [Parameter(ParameterSetName='Patch')][ValidateRange(10,100)][int]$MaxDiskPercent=90,
+    [Parameter(ParameterSetName='Patch')][ValidateRange(5,60)][int]$ObservationSeconds=5,
+    [Parameter(ParameterSetName='Patch')][ValidateRange(0,3)][int]$EditionRetries=1,
+    [Parameter(ParameterSetName='Patch')][ValidateNotNullOrEmpty()][string]$ResumeFrom,
     [Parameter(Mandatory, ParameterSetName='Patch', Position=0)]
     [Parameter(Mandatory, ParameterSetName='List', Position=0)]
     [Parameter(Mandatory, ParameterSetName='Filter', Position=0)]
@@ -529,35 +543,6 @@ function Get-SpaceInfo {
         $drive = $fs.GetDrive($fs.GetDriveName($path))
         if ($drive.DriveType -ne 3) { throw "Cannot check free space for $Directory. $_" }
         $share = $drive.ShareName
-function Invoke-OfflineComponentCleanup {
-    param([string]$MountPath, [string]$ScratchPath, [string]$Logs, [array]$Packages)
-    $status = Join-Path $Logs 'CleanupStatus.txt'
-    $pending = @($Packages | Where-Object {
-        ([string]$_.PackageState -replace '\s','') -match 'Pending$'
-    })
-    if ($pending.Count -or (Test-Path -LiteralPath (Join-Path $MountPath 'Windows\WinSxS\pending.xml') -PathType Leaf)) {
-        $reason = 'Skipped component cleanup because servicing actions are pending.'
-        Set-Content -LiteralPath $status -Value $reason -Encoding UTF8
-        Write-Warning "$reason See $status"
-        return $false
-    }
-
-    $log = Join-Path $Logs 'ComponentCleanup.log'
-    Write-Verbose "Offline DISM cleanup log: $log"
-    $arguments = @("/Image:$MountPath", '/Cleanup-Image', '/StartComponentCleanup',
-        '/NoRestart', "/ScratchDir:$ScratchPath", "/LogPath:$log")
-    & "$env:SystemRoot\System32\dism.exe" @arguments | Out-Host
-    $code = $LASTEXITCODE
-    if ($code -notin 0,3010) {
-        $reason = "Component cleanup failed with exit code $code. See $log."
-        Set-Content -LiteralPath $status -Value $reason -Encoding UTF8
-        throw $reason
-    }
-    if ($code -eq 3010) { Write-Warning 'DISM reports that a restart is required to finish cleanup.' }
-    Set-Content -LiteralPath $status -Value "Component cleanup completed. DISM exit code $code." -Encoding UTF8
-    return $true
-}
-
         if (!$share) { $share = $fs.GetDriveName($path) }
         [pscustomobject]@{ Id=$share.TrimEnd('\'); Free=[long]$drive.AvailableSpace; Folder=$Directory }
     }
@@ -697,7 +682,7 @@ function Compress-StagedWim {
         BeforeBytes=$beforeBytes; CandidateBytes=$null; Selected=$false
     }
     if ($WimlibV7Path) {
-        Start-BuildStep "Recompressing all retained indexes with V7 $V7Quality ($V7Threads threads)."
+        Start-BuildStep "Recompressing all retained indexes with V8.1 $V7Quality ($V7Threads threads)."
         $result = Invoke-V7Process export @('export',$Wim,'all',$candidate,'--recompress',
             '--compress=LZX:50','--chunk-size=32768',"--threads=$V7Threads",'--include-integrity') $Logs -Accelerate
         $coverage = Get-V7Coverage $result.Diagnostics
@@ -767,10 +752,10 @@ function Compress-StagedWim {
 }
 
 function Test-BuildSpace {
-    param($WorkVolume, $OutputVolume, [long]$SourceBytes, [long]$PackageBytes, [int]$Count, [long]$Reserve, [switch]$Compact)
+    param($WorkVolume, $OutputVolume, [long]$SourceBytes, [long]$PackageBytes, [int]$Count, [long]$Reserve, [switch]$Compact,[long]$ExtraWork=0)
     $mediaBytes = $SourceBytes + $PackageBytes * $Count
     $scratchBytes = if ($Count) { 8GB + 2L * $PackageBytes } else { 1GB }
-    $workBytes = $mediaBytes + $scratchBytes
+    $workBytes = $mediaBytes + $scratchBytes + $ExtraWork
     $outputBytes = $mediaBytes + 128MB
     # The temporary WIM is gone before the output ISO is created.
     if ($Compact -and $WorkVolume.Id -ne $OutputVolume.Id) { $workBytes += $mediaBytes + 512MB }
@@ -851,6 +836,10 @@ if (-not [Environment]::Is64BitProcess) {
 
 Import-Module Dism -ErrorAction Stop
 Import-Module Storage -ErrorAction Stop
+if(!$ParallelServicing -and ($PSBoundParameters.Keys -match '^(AdaptiveScheduling|MaxConcurrentImages|MaxDiskPercent|ObservationSeconds|EditionRetries|ResumeFrom)$')){
+    throw 'Edition scheduling options require -ParallelServicing.'
+}
+if($ParallelServicing -and $PSVersionTable.PSEdition -ne 'Desktop'){throw 'Use Windows PowerShell 5.1 for parallel servicing.'}
 
 if ($WimlibV7Path) {
     . "$PSScriptRoot\..\WimAdaptive.ps1"
@@ -870,7 +859,7 @@ if ($WimlibV7Path) {
     $V7Layout=@{Compact='Compact';Dense='Dense';Tile='Tile';Adaptive='Adaptive'}[$V7Layout]
     $CompactWim = $true
     $v7File = Get-Item -LiteralPath $WimlibV7Path -ErrorAction Stop
-    if ($v7File -isnot [IO.FileInfo] -or $v7File.Extension -ne '.exe') { throw 'Specify the V7 executable file.' }
+    if ($v7File -isnot [IO.FileInfo] -or $v7File.Extension -ne '.exe') { throw 'Specify the V8.1 executable file.' }
     $WimlibV7Path = $v7File.FullName
     $V7Quality = @{Short='Short'; Paired='Paired'; Legacy='Legacy'}[$V7Quality]
 }
@@ -1034,7 +1023,7 @@ try {
         return
     }
     if($WimlibV7Path){
-        Write-Step "Verifying the source WIM with V7 ($V7Verify)."
+        Write-Step "Verifying the source WIM with V8.1 ($V7Verify)."
         $null=Invoke-V7Process source-verify @('verify',$sourceWim) $logRoot
     }
     if (!$efiOverride -and !(Test-Path -LiteralPath (Join-Path $isoRoot $efiRelative) -PathType Leaf)) {
@@ -1055,7 +1044,12 @@ try {
     Test-BuildSpace (Get-SpaceInfo $workParent) (Get-SpaceInfo $outputParent) `
         $sourceBytes $packageBytes $selected.Count ($SpaceReserveGB * 1GB) -Compact:$CompactWim
     $copyOptions = @('/E','/XJ','/COPY:DAT','/DCOPY:DAT','/A-:R','/R:2','/W:2','/NP')
-    if ($reduce) {
+    if ($ParallelServicing) {
+        $jobBudget=(Get-Item -LiteralPath $sourceWim).Length+2L*$packageBytes+4GB
+        $extra=$plan.Count*$jobBudget+([math]::Min($plan.Count,$MaxConcurrentImages)*4GB)
+        Test-BuildSpace (Get-SpaceInfo $workParent) (Get-SpaceInfo $outputParent) $sourceBytes $packageBytes $selected.Count ($SpaceReserveGB*1GB) -Compact:$CompactWim -ExtraWork $extra
+    }
+    if ($reduce -or $ParallelServicing) {
         $copyOptions += @('/XF', $sourceWim)
         Write-Warning 'Check unattended Setup index references against IndexMap.csv.'
     }
@@ -1065,6 +1059,10 @@ try {
     if ($WimlibV7Path) { $build.Total += 2 } elseif ($CompactWim) { $build.Total += $plan.Count }
     $cleanedCount = 0
     if ($CleanupComponentStore) { $build.Total += $selected.Count }
+    if ($ParallelServicing) {
+        $build.Total=9+$plan.Count
+        if($WimlibV7Path){$build.Total+=2}elseif($CompactWim){$build.Total+=$plan.Count}
+    }
     Write-Verbose "Planned $($build.Total) steps for $($plan.Count) retained images and $($selected.Count) images to service."
     Start-BuildStep "Copying $isoRoot to the working directory."
     $robocopyLog = Join-Path $logRoot 'Robocopy.log'
@@ -1079,7 +1077,9 @@ try {
     }
 
     $wimPath = Join-Path $mediaRoot 'sources\install.wim'
-    if ($reduce) {
+    if ($ParallelServicing) {
+        . "$PSScriptRoot\Build-EditionSet.ps1"
+    } elseif ($reduce) {
         if (Test-Path -LiteralPath $wimPath) { throw 'Expected a new destination WIM for export.' }
         foreach ($row in $plan) {
             Start-BuildStep "Exporting source index $($row.SourceIndex) as $($row.OutputIndex)."
@@ -1121,101 +1121,15 @@ try {
     if ($skipPackages) { Write-Step 'Skipping package installation.' }; if ($selected.Count) { Write-Step "Selected output indexes: $($selected -join ', ')" }
 
     $indexNumber = 0
-    foreach ($index in $selected) {
+    if (!$ParallelServicing) { foreach ($index in $selected) {
         $indexLog = Join-Path $logRoot "Index-$index"
         New-Item -Path $indexLog -ItemType Directory | Out-Null
 
         $indexNumber++
         $label = "Image $indexNumber/$($selected.Count) (output index $index)"
         Write-Verbose "$label logs: $indexLog"
-        Start-BuildStep "$label - mounting WIM."
-        Mount-WindowsImage -ImagePath $wimPath -Index $index -Path $mountRoot `
-            -CheckIntegrity -ScratchDirectory $scratch -LogPath (Join-Path $indexLog 'Mount.log') |
-            Out-Host
-        $wimMounted = $true
-
-        Get-WindowsPackage -Path $mountRoot -ScratchDirectory $scratch `
-            -LogPath (Join-Path $indexLog 'Before.log') |
-            Select-Object PackageName, PackageState, ReleaseType, InstallTime |
-            Export-Csv -LiteralPath (Join-Path $indexLog 'Packages-Before.csv') -NoTypeInformation
-
-        for ($i = 0; $i -lt $packages.Count; $i++) {
-            $package = $packages[$i]
-            $packageLog = Join-Path $indexLog ('{0:D3}-{1}.log' -f ($i + 1), $package.BaseName)
-            Write-Verbose "Package log: $packageLog"
-            Start-BuildStep "$label - package $($i + 1)/$($packages.Count) - $($package.Name)"
-
-            try {
-                # Applicability checks remain enabled. Do not skip pending work:
-                # offline servicing legitimately leaves some packages pending.
-                Add-WindowsPackage -Path $mountRoot -PackagePath $package.FullName `
-                    -ScratchDirectory $scratch -LogPath $packageLog -NoRestart -ErrorAction Stop |
-                    Format-List | Out-Host
-            }
-            catch {
-                throw "Package $($package.Name) failed on index $index. Review $packageLog. $($_.Exception.Message)"
-            }
-        }
-
-        $didClean = $false
-        if ($CleanupComponentStore) {
-            Start-BuildStep "$label - checking and cleaning the offline component store."
-            $currentPackages = @(Get-WindowsPackage -Path $mountRoot -ScratchDirectory $scratch `
-                -LogPath (Join-Path $indexLog 'BeforeCleanup.log'))
-            $didClean = Invoke-OfflineComponentCleanup $mountRoot $scratch $indexLog $currentPackages
-            if ($didClean) { $cleanedCount++ }
-        }
-
-        $inventory = @(Get-WindowsPackage -Path $mountRoot -ScratchDirectory $scratch `
-            -LogPath (Join-Path $indexLog 'After.log'))
-
-        $inventory | Select-Object PackageName, PackageState, ReleaseType, InstallTime |
-            Export-Csv -LiteralPath (Join-Path $indexLog 'Packages-After.csv') -NoTypeInformation
-
-        $rollups = @($inventory | Where-Object { $_.PackageName -like 'Package_for_RollupFix~*' })
-        $rollups | Select-Object PackageName, PackageState | Format-Table -AutoSize | Out-Host
-
-        if ($PSBoundParameters.ContainsKey('ExpectedRollupBuild')) {
-            $pattern = '~\d+\.' + $ExpectedRollupBuild + '\.'
-            $expected = @($rollups | Where-Object {
-                $_.PackageName -match $pattern -and
-                ([string]$_.PackageState -replace '\s', '') -in @('Installed', 'InstallPending')
-            })
-            if ($expected.Count -eq 0) {
-                throw "Expected rollup revision $ExpectedRollupBuild is not Installed or InstallPending on index $index."
-            }
-            Write-Step "Verified rollup revision $ExpectedRollupBuild in offline package inventory."
-        }
-
-        # A matching trust-list file may be available in the serviced image.
-        # Instead of assuming differing files are interchangeable, require an
-        # explicit trust list if multiple selected indexes disagree.
-        $imageTrust = Join-Path $mountRoot 'Windows\Boot\EFI\boot.stl'
-        if ($BootTrustPolicy -ne 'Preserve' -and -not $trustOverride -and (Test-Path -LiteralPath $imageTrust -PathType Leaf)) {
-            if ((Get-Item -LiteralPath $imageTrust).Length -gt 0) {
-                $hash = (Get-FileHash -LiteralPath $imageTrust -Algorithm SHA256).Hash
-                if ($trustHash -and $trustHash -ne $hash) {
-                    throw 'Selected WIM indexes contain different boot.stl files. Supply a matching -BootTrustListPath.'
-                }
-                $trustCandidate = Join-Path $runRoot 'boot.stl'
-                Copy-Item -LiteralPath $imageTrust -Destination $trustCandidate -Force
-                $trustHash = $hash
-            }
-        }
-
-        if ($skipPackages -and !$didClean) {
-            Start-BuildStep "$label - closing unchanged image."
-            Dismount-WindowsImage -Path $mountRoot -Discard -ScratchDirectory $scratch `
-                -LogPath (Join-Path $indexLog 'Unchanged.log') | Out-Host
-            $wimMounted = $false
-            continue
-        }
-        Start-BuildStep "$label - committing changes."
-        Dismount-WindowsImage -Path $mountRoot -Save -CheckIntegrity `
-            -ScratchDirectory $scratch -LogPath (Join-Path $indexLog 'Commit.log') |
-            Out-Host
-        $wimMounted = $false
-    }
+        . "$PSScriptRoot\Service-Edition.ps1"
+    }}
 
     if ($CleanupComponentStore) {
         Write-Step "Component cleanup completed on $cleanedCount of $($selected.Count) selected images."
@@ -1362,6 +1276,15 @@ finally {
     if ($transcriptStarted) { Stop-Transcript | Out-Null }
 
     if (!$ListIndexes -and $succeeded -and -not $KeepWorkspace -and -not $wimMounted) {
+        if($ParallelServicing){
+            # Only release successful private WIMs created by this invocation.
+            foreach($row in $plan){
+                $owned=$completed[[int]$row.SourceIndex].Folder
+                if($owned.StartsWith($jobsRoot+'\',[StringComparison]::OrdinalIgnoreCase)){
+                    Remove-Item -LiteralPath (Join-Path $owned 'install.wim') -Force -ErrorAction Continue
+                }
+            }
+        }
         # Preserve diagnostic logs and remove only this run's temporary files.
         foreach ($directory in @($mediaRoot, $mountRoot, $scratch)) {
             try { Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction Stop }

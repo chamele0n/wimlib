@@ -8,7 +8,7 @@ param(
     [Parameter(Mandatory)][ValidateRange(1,65535)][int]$Index,
     [Parameter(Mandatory)][string]$WorkRoot,
     [string[]]$PackagePath=@(),
-    [string]$Exe="$PSScriptRoot\..\wimlib-1.14.5-gpu-v8.0-rc1-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\..\wimlib-1.14.5-gpu-v8.1-windows-x86_64-bin\wimlib-imagex.exe",
     [ValidateRange(1,64)][int]$Threads=12,
     [string]$Device='Auto',
     [ValidateSet('OpenCL','CUDA')][string]$Backend='OpenCL'

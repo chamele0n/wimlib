@@ -20,7 +20,7 @@
 .EXAMPLE
     .\New-CompactWindowsIso.ps1 -RebuildOnly -CompactWim -SourceIso D:\Patched.iso -OutputIso D:\Compact.iso
 .PARAMETER WimlibV7Path
-    Path to your trusted V7 wimlib-imagex.exe. Uses V7 to export selected
+    Path to your trusted V8.1 wimlib-imagex.exe. Uses wimlib to export selected
     editions before DISM servicing and enables final install.wim
     compaction with experimental GPU LZX. Plain -CompactWim uses DISM.
     See Logs/WimCompression.csv and V7-export.err in the run directory.
@@ -34,7 +34,7 @@
     OpenCL (default) or CUDA with the optional plugin.
 .PARAMETER V7Verify
     With -WimlibV7Path verify source and candidate WIMs using Auto (default),
-    CPU, Resident or CrossCheck. GPU verification requires V8.0-rc1 OpenCL.
+    CPU, Resident or CrossCheck. GPU verification requires V8.1 OpenCL.
 .PARAMETER PipelineIntegrity
     Overlap integrity table reads and digest jobs. Defaults to enabled.
 .PARAMETER V7ParallelDecode
@@ -652,7 +652,7 @@ function Compress-StagedWim {
         BeforeBytes=$beforeBytes; CandidateBytes=$null; Selected=$false
     }
     if ($WimlibV7Path) {
-        Start-BuildStep "Recompressing all retained indexes with V7 $V7Quality ($V7Threads threads)."
+        Start-BuildStep "Recompressing all retained indexes with V8.1 $V7Quality ($V7Threads threads)."
         $result = Invoke-V7Process export @('export',$Wim,'all',$candidate,'--recompress',
             '--compress=LZX:50','--chunk-size=32768',"--threads=$V7Threads",'--include-integrity') $Logs -Accelerate
         $coverage = Get-V7Coverage $result.Diagnostics
@@ -825,7 +825,7 @@ if ($WimlibV7Path) {
     $V7Layout=@{Compact='Compact';Dense='Dense';Tile='Tile';Adaptive='Adaptive'}[$V7Layout]
     $CompactWim = $true
     $v7File = Get-Item -LiteralPath $WimlibV7Path -ErrorAction Stop
-    if ($v7File -isnot [IO.FileInfo] -or $v7File.Extension -ne '.exe') { throw 'Specify the V7 executable file.' }
+    if ($v7File -isnot [IO.FileInfo] -or $v7File.Extension -ne '.exe') { throw 'Specify the V8.1 executable file.' }
     $WimlibV7Path = $v7File.FullName
     $V7Quality = @{Short='Short'; Paired='Paired'; Legacy='Legacy'}[$V7Quality]
 }
@@ -989,7 +989,7 @@ try {
         return
     }
     if($WimlibV7Path){
-        Write-Step "Verifying the source WIM with V7 ($V7Verify)."
+        Write-Step "Verifying the source WIM with V8.1 ($V7Verify)."
         $null=Invoke-V7Process source-verify @('verify',$sourceWim) $logRoot
     }
     if (!$efiOverride -and !(Test-Path -LiteralPath (Join-Path $isoRoot $efiRelative) -PathType Leaf)) {
