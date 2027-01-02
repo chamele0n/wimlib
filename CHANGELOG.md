@@ -1,12 +1,23 @@
-# GPU fork changelog
+# Changelog for the Windows GPU fork of wimlib
 
-This file tracks the Windows GPU experiments based on upstream wimlib 1.14.5
-(cd5e231c). [NEWS.md](NEWS.md) remains the upstream release history.
-V1 through V6 are reconstructed from the saved source snapshots and test
-reports. These labels describe prototypes, not Git tags or upstream releases.
-Add new fork changes at the top, including verification status.
+This fork builds on wimlib 1.14.5 (`cd5e231c`). See [upstream release history](NEWS.md)
+for the original project, [GPU setup](GPU-START-HERE.md) for build instructions
+and [ISO servicing](SERVICING.md) for workflow options.
 
-## 8.5 - Windows filesystem pipeline preview
+The first changelog commit was V7.2 (`ff31e55c`). Earlier entries draw on
+saved prototypes and test reports. Version labels include intermediate
+builds that share a Git commit. Hardware timings below come from the
+Core i9-12900K and GeForce RTX 5070 Ti test machine unless otherwise noted.
+Synthetic captures, direct WIM exports and filesystem round trips measure
+different workloads.
+
+| Series | Milestones |
+| --- | --- |
+| [V8.0 RC1](#v80-rc1--windows-release-candidate-and-verification-cache) through [V8.5](#v85--windows-filesystem-pipeline) | Release checks, edition servicing, direct WIM reads and parallel filesystem work |
+| [V7](#v7--opencl-device-selection-and-compact-transfers) through [V7.9](#v79--automatic-verification-and-compatibility-tests) | Device selection, adaptive scheduling, PerfMon and GPU verification |
+| [V1](#v1--first-windows-prototype) through [V6](#v6--compression-quality-and-real-media) | OpenCL match search, batching, shared dispatch and compression quality |
+
+## V8.5 — Windows filesystem pipeline
 
 - Add opt-in per-file creation, write and metadata jobs for eligible verified
   streams on fresh staging trees. Preserve directory ordering, serialize
@@ -24,14 +35,41 @@ Add new fork changes at the top, including verification status.
 - Record queue, file latency and GPU coverage in round-trip logs and CSV.
   Extend release checks for asynchronous reads, pipeline output, timestamps,
   alternate streams, hard links, GPU decode and direct export.
-- V8.4 reference on Server 2019 index 2 with 16 readers and 64 MiB was
-  233.319 s apply, 113.929 s capture and 375.375 s total. V8.3's best
-  was 349.626 s total. These single runs do not isolate a version effect.
-- PowerShell fixtures and isolated native queue checks passed locally.
-  CLANG64, actual GPU decoding, full servicing and Windows Setup remain
-  to be validated on the target machine.
+- Local PowerShell fixtures and isolated native queue tests passed.
+  All 16 Windows release checks passed with `-RequireGpu -TestQueues`,
+  including CPU, fallback, hardware, direct export and truncated input.
 
-## 8.4 - Experimental Windows WIM reads and adaptive filesystem queues
+### Server 2019 round trips
+
+Each row is one update-free run of index 2 with 20 compression threads,
+eight WIM readers, up to 16 capture readers and a 64 MiB capture buffer.
+Total time includes source hashing, queueing and output verification.
+All seven captures reported 268,699 GPU chunks and zero fallback chunks.
+
+| Apply workers | Options beyond the baseline | Apply (s) | Capture (s) | Total (s) |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | Baseline | 238.994 | 111.653 | 382.792 |
+| 8 | PipelineApply + ReadyCapture | 207.020 | 107.815 | 340.059 |
+| 8 | PipelineApply + ReadyCapture + AsyncCapture | 203.947 | 241.902 | 471.276 |
+| 8 | PipelineApply + ReadyCapture + AsyncCapture + GpuApply | 225.334 | 267.586 | 519.332 |
+| 8 | PipelineApply + ReadyCapture + AsyncCapture + FixedReaders | 204.298 | 212.629 | 442.633 |
+| 16 | **PipelineApply + ReadyCapture** | **200.296** | **103.497** | **328.487** |
+| 16 | PipelineApply + ReadyCapture + FileGroups | 212.762 | 104.759 | 343.357 |
+
+The fastest run saved 54.3 seconds (14.2%) against the baseline. All 54,878
+pipeline jobs finished, including 49,446 out of order and 46,653 whose files
+were created in advance. These runs cover one edition. Full ISO servicing
+and a Windows Setup boot test remain unconfirmed for V8.5.
+
+### Known limitations
+
+- Asynchronous capture remained slower even with 16 fixed readers.
+- GPU apply decoded 22,152 chunks on the GPU and reported 149,648 CPU batch
+  chunks. V8.5 stops GPU attempts after three cumulative batch failures
+  during an apply step. Success does not reset the count. The log does
+  not establish the failure cause or whether the failures were consecutive.
+
+## V8.4 — Direct WIM reads and adaptive filesystem queues
 
 - Add opt-in range reads for small standalone resources with private file
   handles, private decompressors, ordered callbacks and existing digest checks.
@@ -44,9 +82,13 @@ Add new fork changes at the top, including verification status.
 - Add nine optional filesystem counters, scan timing and a read-only artifact
   inventory. Standalone tests can discard their verified output WIM.
 - Windows PowerShell fixtures and isolated native queue tests passed locally.
-  Full CLANG64 build, hardware timings and Windows Setup validation pending.
+  All 16 Windows release checks and 30 synthetic PerfMon updates passed.
+- Server 2019 index 2 direct GPU exports took 35.285, 26.395, 24.997 and
+  25.194 seconds with 0, 4, 8 and 16 range readers. Each output verified
+  at 4,279,378,375 bytes. The separate filesystem round trip took 375.375 s
+  with 233.319 s for apply and 113.929 s for capture.
 
-## 8.3 - Experimental Windows capture and apply queues
+## V8.3 — Parallel capture and apply queues
 
 - Add opt-in concurrent file reads and hashing, ordered deduplication and
   reuse of buffered file data for CPU or OpenCL compression. Bound queued
@@ -59,19 +101,11 @@ Add new fork changes at the top, including verification status.
 - Avoid a scheduler/worker stage.txt sharing violation seen in the handoff
   fixture. Publish progress via a temporary file and replacement.
 - Add -TestQueues to Test-WimRelease.ps1. Five PowerShell fixtures and an
-  isolated Windows queue harness passed locally. Full CLANG64 build, real
-  NTFS round trips, GPU timing, servicing and boot validation are pending.
+  isolated Windows queue harness passed locally.
+- The fastest recorded round trip took 349.626 s. With 16 capture readers,
+  one GPU capture took 100.009 s and reported zero fallback chunks.
 
-## 8.2 servicing script hotfix
-
-- Group mount tests, round trips and ISO servicing under the system drive WimTest folder. Explicit -WorkRoot paths still take precedence.
-
-- Resolve the DISM list entry by source index and match its label against NAME
-  or DISPLAYNAME on that same XML record. Preserve both fields on recapture.
-- Add -MetadataOnly to Test-EditionRoundTrip.ps1 and include the compared
-  values on failure. Standalone errors no longer recommend -ResumeFrom.
-
-## 8.2 - Experimental applied-image servicing
+## V8.2 — Applied-image and virtual disk servicing
 
 - Add ApplyCapture and VirtualDisk modes to the isolated worker pipeline.
   Keep Mount as default. Use ordered package application, strict ACL handling,
@@ -81,10 +115,20 @@ Add new fork changes at the top, including verification status.
 - Schedule GPU and CPU captures separately. Record grants, observed coverage and
   elapsed costs. Skip a second compression pass by default for recaptured images.
 - Add an update-free single-edition round trip and synthetic capture fixtures.
-  The local fixture uses a stand-in executable. Real Hyper-V, DISM, OpenCL and
-  boot validation are outstanding. No new native compression algorithm.
+  The local fixture uses a stand-in executable.
+- Server 2019 Standard Desktop Experience passed the metadata check and
+  GPU round trip. Apply took 248.503 s and capture took 292.713 s, with
+  565.663 s total. Hyper-V servicing and boot validation remain unconfirmed.
 
-## 8.1.1 - Mount measurements and servicing diagnostics
+### Servicing script hotfix
+
+- Group mount tests, round trips and ISO servicing under the system drive WimTest folder. Explicit -WorkRoot paths still take precedence.
+- Resolve the DISM list entry by source index and match its label against NAME
+  or DISPLAYNAME on that same XML record. Preserve both fields on recapture.
+- Add -MetadataOnly to Test-EditionRoundTrip.ps1 and include the compared
+  values on failure. Standalone errors no longer recommend -ResumeFrom.
+
+## V8.1.1 — Mount benchmarks and servicing diagnostics
 
 - Compare fresh private mounts, optimized mounts, package enumeration and
   unchanged save or discard without applying updates. Alternate order on repeats.
@@ -95,9 +139,11 @@ Add new fork changes at the top, including verification status.
   standalone worker verification to final verification while retaining hashes,
   inventory checks and DISM integrity checks. Experimental, use Strict for release.
 - Update ISO report labels and package names. The native codec is unchanged.
-  Local validation uses fixtures. Real servicing and boot tests remain pending.
+- Scheduler, handoff and mount fixtures passed. With inventory and an
+  unchanged save, standard mount plus dismount took 397.288 s and optimized
+  mount plus dismount took 384.426 s. These single runs exclude inventory.
 
-## 8.1 - Experimental parallel ISO servicing
+## V8.1 — Parallel ISO servicing
 
 - Keep verbose scheduler output focused on edition stage changes, resource
   limits, admission decisions and 30-second summaries. Suppress repetitive
@@ -113,9 +159,11 @@ Add new fork changes at the top, including verification status.
 - Include the ISO scripts and [servicing guide](SERVICING.md) in Windows packages.
   The compressor and DISM servicing engine are unchanged.
 - Local checks use simulated jobs and separate Windows PowerShell workers with
-  mock servicing. Real concurrent DISM, VM boot and timing remain unverified.
+  mock servicing.
+- The Windows scheduler log showed source indexes 2 and 4 both servicing
+  package 2 of 3 concurrently. This observation covers admission and overlap.
 
-## 8.0 RC1 — Windows x64 GPU fork
+## V8.0 RC1 — Windows release candidate and verification cache
 
 - Fix the MSYS2 CLANG64 build of the verification cache. Use bounded
   wide-character formatting for all three paths and skip the cache if
@@ -132,13 +180,12 @@ Add new fork changes at the top, including verification status.
   Test-WimReleaseIso.ps1 checks Windows setup media before VM testing.
 - Extend tests for missing drivers, failed initialization, transient and
   persistent profiling errors, stale hints and pressure recovery.
-- V7.9 reference on patched Server 2019, three exports per mode, one
-  source verification per mode. Median workflow 123.088 s CPU and
-  91.842 s hybrid. Size difference +55.915 MiB. RC1 results are pending.
-- Local MSVC harnesses passed on Intel OpenCL and simulated PowerShell
-  workflows passed. See RC1.md for pending build, GPU and VM checks.
+- Local Intel OpenCL and simulated PowerShell checks passed. The Windows
+  CLANG64 build and packaging completed. All 13 hardware-required smoke
+  checks passed, and CPU verification of the two-image WIM succeeded.
+  See [RC1 checklist](RC1.md) for deployment checks.
 
-## V7.9 — Experimental Windows preview
+## V7.9 — Automatic verification and compatibility tests
 
 - Compare concurrent CPU and GPU verification against estimated CPU time
   over sampled windows. Rotate through size classes and keep independent
@@ -151,15 +198,13 @@ Add new fork changes at the top, including verification status.
   decisions for 24 hours in Test-RealWim with separate source and output keys.
 - Add Test-WimCompatibility.ps1 and ISO script verification modes with CSV
   logs. DISM continues to service Windows packages.
-- V7.8 reference on the patched Server 2019 image, three trials each.
-  Median verification took 19.169 s at depth one and 18.900 s with adaptive
-  settings. The full GPU workflow took 93.723 s versus 123.357 s on CPU.
-  Both included the same CPU source check.
-- Checked locally with scheduler, pressure, integrity, OpenCL and PowerShell
-  harnesses including simulated WIM and ISO runs. V7.9 full Windows build,
-  real WIM timings and boot tests remain pending.
+- Local scheduler, pressure, integrity, OpenCL and PowerShell harnesses
+  passed, including simulated WIM and ISO runs.
+- Patched Server 2019 median workflow times were 123.088 s CPU and
+  91.842 s hybrid, with three exports and one source verification per mode.
+  The hybrid output was 55.915 MiB larger.
 
-## V7.8 — Experimental Windows preview
+## V7.8 — Out-of-order verification and adaptive queue depth
 
 - Dispatch independent size-grouped resources to multiple OpenCL queues
   sharing one program. Check each result against its resource digest as
@@ -175,11 +220,12 @@ Add new fork changes at the top, including verification status.
 - Enable GPU ranking and parsing with Windows --gpu. Add -GpuPreset to
   the benchmark. Retain the separate advanced switches, CPU-only mode
   and V7.7 PerfMon registration.
-- V7.7 patched-image reference medians were 77.950 s CPU export and
-  51.610 s GPU export. All three automatic runs selected CPU verification.
-  V7.8 real WIM and RTX measurements are pending.
+- On patched Server 2019, three trials per configuration gave median
+  verification times of 19.169 s at depth one and 18.900 s with adaptive
+  settings. The GPU workflow took 93.723 s versus 123.357 s on CPU.
+  Both included the same CPU source check.
 
-## V7.7 — Experimental Windows preview
+## V7.7 — Hybrid verification and GPU load control
 
 - Overlap one OpenCL verification batch with independent CPU streams.
   Adapt CPU group size to measured times and keep file access and progress
@@ -198,9 +244,11 @@ Add new fork changes at the top, including verification status.
   for CPU-only adaptive runs. Keep native library defaults unchanged.
 - Local checks include an Intel OpenCL smoke test, Windows digest
   comparisons, synthetic scheduler and pressure tests, and mocked
-  PowerShell routing. Full MSYS2 build and real RTX WIM timings pending.
+  PowerShell routing.
+- On the patched image, median export took 77.950 s CPU and 51.610 s GPU.
+  All three automatic runs selected CPU verification.
 
-## V7.6 — Experimental Windows preview
+## V7.6 — GPU verification and parallel integrity checks
 
 - Add an opt-in OpenCL verification pass for whole non-solid 32 KiB LZX
   resources up to 256 KiB. Keep decoded bytes on the GPU through E8
@@ -218,10 +266,12 @@ Add new fork changes at the top, including verification status.
   registration remains valid. CU installation and cleanup are unchanged.
 - Local checks included small Intel OpenCL decoder and independent Windows
   digest comparisons, malformed input, scheduler simulations, CPU controller
-  startup and PowerShell mock routing. Full CLANG64 build, NVIDIA execution,
-  real WIM compatibility and performance remain unvalidated.
+  startup and PowerShell mock routing.
+- With four integrity workers, median export took 78.152 s CPU and 51.928 s
+  GPU over three runs. Median export plus verification took 101.295 s and
+  75.274 s respectively. Output verification took about 23 s in both modes.
 
-## V7.5 — Experimental Windows preview
+## V7.5 — GPU ranking, partial parsing and overlapping verification
 
 - Give each dispatcher one to four independent result slots. Keep the
   preprocessed data and matches alive until the last CPU borrower finishes.
@@ -241,16 +291,17 @@ Add new fork changes at the top, including verification status.
   Pipeline. Extend the synthetic probe and add Buffers and Adaptive views.
 - Local checks covered controller decisions, simulated dispatch and fallback,
   decoder team reuse, ordered delivery and simulated failures, AVX2 arithmetic, small Intel OpenCL comparisons and
-  Windows PowerShell 5.1 mock phase routing. The complete CLANG64 build,
-  real-WIM integrity and timing, RTX tests and live PerfMon registration
-  remain to be validated on the benchmark machine.
+  Windows PowerShell 5.1 mock phase routing.
+- All 30 synthetic PerfMon updates passed. On the patched WIM, GPU ranking
+  and parsing with overlapped verification reduced median export time from
+  81.194 s to 54.894 s in three runs. The GPU output grew by 55.915 MiB.
 
-## V7.4 — Experimental Windows preview
+## V7.4 — All-phase PerfMon counters and parallel decoding
 
 - Fix Show-WimPerfMon.ps1 scaling on Windows PowerShell 5.1 using the
   native ICounterItem interface. Check the applied scale and keep the
   graph open if scaling fails. Tested all three views with built-in
-  Windows counters. Target-machine wimlib counter display remains to test.
+  Windows counters.
 - Keep a single PerfMon instance across benchmark phases and iterations.
   The stable category "wimlib GPU" contains 37 counters and needs a one-time
   installation. V7.3 can coexist. Test-WimPerfMon.ps1 probes write and
@@ -272,11 +323,12 @@ Add new fork changes at the top, including verification status.
   and all existing verification checks. Report stream verification timings.
 - Local checks include Windows policy, scheduler and decoder harnesses,
   Windows PowerShell 5.1 mock launches and a two-chunk Intel Iris Xe OpenCL
-  comparison (identical offsets, 131072 vs 122880 download bytes). Full
-  CLANG64 build, installed counter readback, GUI and real WIM performance
-  on the target RTX system remain to be validated.
+  comparison (identical offsets, 131072 vs 122880 download bytes).
+- PerfMon published samples across source checks, exports and verification.
+  Three runs gave median export times of 84.648 s CPU and 58.748 s GPU.
+  The GPU output was 27.570 MiB larger.
 
-## V7.3 — Experimental Windows preview
+## V7.3 — Worker probes and custom PerfMon counters
 
 - Start cold GPU dispatch at 64 chunks within the configured work and
   batch limits. The worker and dispatch controllers can ramp together
@@ -296,18 +348,12 @@ Add new fork changes at the top, including verification status.
 - Added optional Test-RealWim -PublishCounters and separate registration
   and removal through WimPerfMon.ps1. No automatic registration.
 - Local policy, wait accounting, queue, host validation, monitor, reporting
-  and mocked launch tests passed. Full CLANG64 build, live counter
-  publication and GPU benchmark validation remain outstanding.
+  and mocked launch tests passed.
+- The updated synthetic probe exposed a visible PerfMon instance with
+  matching .NET and PDH readings. The real benchmark kept an instance
+  available across phases but published adaptive values only during GPU export.
 
-## V7.2 — Windows OpenCL measurements
-
-On the patched Server 2019 image, 20 workers and Short Compact took
-64.858, 58.453 and 58.492 s with fixed batches of 32, 64 and 128 respectively
-(one run each). Fixed 18 workers at 64 had a median of 60.078 s. Three
-cache-enabled Balanced runs had a median of 61.266 s. All of those exports
-verified with a 27.57 MiB gap to CPU. PDH GPU telemetry was observed.
-
-## V7.2 — Experimental Windows preview
+## V7.2 — Predictive worker scaling
 
 - Added predictive CPU worker scaling using baseline load, observed cost
   per worker and available headroom. Added MaxWorkerStep, RampPercent
@@ -328,9 +374,15 @@ verified with a 27.57 MiB gap to CPU. PDH GPU telemetry was observed.
 - Stop sampling chunks once the layout decision is certain. Limit alternate
   match searches to longer hits with materially shorter offsets.
 - Added synthetic counter, scheduling and PowerShell regression checks.
-  Replayed V7.1 telemetry. Real GPU speed and output size remain untested.
+  Replayed V7.1 telemetry.
 
-## V7.1 — Windows OpenCL preview
+On the patched Server 2019 image, 20 workers and Short Compact took
+64.858, 58.453 and 58.492 s with fixed batches of 32, 64 and 128 respectively
+(one run each). Fixed 18 workers at 64 had a median of 60.078 s. Three
+cache-enabled Balanced runs had a median of 61.266 s. All of those exports
+verified with a 27.57 MiB gap to CPU. PDH GPU telemetry was observed.
+
+## V7.1 — Adaptive resource controls
 
 - The patched WIM Cold Compact export took 63.743 s and Adaptive took
   64.532 s in single runs. Both main pipelines finished with 18 workers.
@@ -359,10 +411,9 @@ verified with a 27.57 MiB gap to CPU. PDH GPU telemetry was observed.
   Rebuild the optional CUDA plugin for the changed kernel interface.
 - Share tuning controls across the benchmark and ISO scripts, save sample and
   decision CSVs, and cache worker counts from verified runs by configuration.
-- Added policy, live monitor and host-side layout tests. Real export speed,
-  compression ratio, GPU-specific readings and Windows Setup remain unverified.
+- Added policy, live monitor and host-side layout tests. Windows Setup remains unverified.
 
-## V7 — OpenCL preview
+## V7 — OpenCL device selection and compact transfers
 
 On the patched WIM at 16 threads with parallel decode, three-run medians
 were 89.197 s CPU, 70.642 s V6 Short, 63.027 s V7 Short Compact and
@@ -423,6 +474,8 @@ was a single run. Native CUDA performance remains unmeasured.
 - Moved predecessor construction to OpenCL and added a CPU reference check.
   Instrumented upload, predecessor generation, search, download, preparation,
   validation and waiting. Distinguished GPU chunk coverage from utilization.
+- A 4 GiB eight-thread comparison reached 283.93 MiB/s on V3, 270.12 on
+  V2 and 354.15 on CPU. All three SHA-256 checks matched.
 
 ## V2.1 — Diagnostics
 
