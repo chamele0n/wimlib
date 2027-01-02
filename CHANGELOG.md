@@ -6,6 +6,21 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## 8.4 - Experimental Windows WIM reads and adaptive filesystem queues
+
+- Add opt-in range reads for small standalone resources with private file
+  handles, private decompressors, ordered callbacks and existing digest checks.
+  Test-DirectWim.ps1 measures single-index recompression without applying files.
+- Allow up to 64 capture readers, 24 apply workers and eight OpenCL lanes.
+  Adaptive capture adjusts queued bytes as well as reader count. Plain hard-link
+  groups can run concurrently during file creation. Keep short names serialized.
+- Resolve the target volume for filesystem capabilities and disable MinGW
+  argument globbing for extended paths. Add E8 boundary and direct export cases.
+- Add nine optional filesystem counters, scan timing and a read-only artifact
+  inventory. Standalone tests can discard their verified output WIM.
+- Windows PowerShell fixtures and isolated native queue tests passed locally.
+  Full CLANG64 build, hardware timings and Windows Setup validation pending.
+
 ## 8.3 - Experimental Windows capture and apply queues
 
 - Add opt-in concurrent file reads and hashing, ordered deduplication and

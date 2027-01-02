@@ -50,7 +50,7 @@ function New-WimPolicy($Bound,[int]$Limit,[string]$Filter,[string]$Engine) {
         try {
             $adapters=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 2 -ErrorAction Stop |
                 Sort-Object PNPDeviceID | ForEach-Object {"$($_.PNPDeviceID) $($_.DriverVersion)"})
-            $key="V8.3|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
+            $key="V8.4|$env:PROCESSOR_IDENTIFIER|$([Environment]::ProcessorCount)|$($adapters -join ',')|$Engine|$Filter|$mode|$threads|$TileSize|$TileThreshold|$DecodeThreads"
         } catch {Write-Verbose "Profile cache disabled. $($_.Exception.Message)"}
     }
     [pscustomobject]@{Enabled=$enabled;Profile=$mode;Ceiling=$threads;Vars=$vars;CacheKey=$key;Quality=$q;Layout=$fmt}

@@ -4500,7 +4500,7 @@ version(void)
 	);
 	tfprintf(stdout, fmt, wimlib_get_version_string());
 #ifdef _WIN32
-    tfprintf(stdout,T("Windows GPU fork 8.3 (OpenCL)\n"));
+    tfprintf(stdout,T("Windows GPU fork 8.4 (OpenCL)\n"));
 #endif
 }
 
@@ -4606,6 +4606,10 @@ usage_all(FILE *fp)
 #ifdef _WIN32
 int wmain(int argc, wchar_t **argv);
 #define main wmain
+#ifdef __MINGW32__
+/* Keep volume GUID and extended path question marks literal at startup. */
+int _dowildcard = 0;
+#endif
 #endif
 
 /* Entry point for wimlib's ImageX implementation.  On UNIX the command

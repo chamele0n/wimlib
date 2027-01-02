@@ -916,7 +916,7 @@ static DWORD WINAPI live_main(void *unused)
             }
         }
         double proc=cpu0 && cpu1>=cpu0?share(cpu1-cpu0,dt*1e7*cores):-1;
-        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld resultDepth=%lld resultFree=%lld resultUsed=%lld bufferWaitMs=%.2f inFlight=%lld batchesSec=%.2f latencyUs=%.2f jobsSec=%.2f decoderActive=%lld decoderUse=%.2f verifyQueue=%lld externalCpu=%.2f controller=%lld gainPct=%lld gpuDecodeMs=%.3f gpuHashMs=%.3f gpuTransferMs=%.3f concurrentCPU=%.2f residentQueue=%lld duty=%lld\n",
+        fwprintf(stderr,L"[live] ms=%llu final=%d cpu=%.2f gpu=%.2f ram=%.2f vram=%.2f privateMiB=%.2f processCpu=%.2f read=%.2f write=%.2f workers=%lld allocated=%lld active=%lld lanes=%lld batch=%lld decode=%lld cpuQueue=%lld gpuQueue=%lld chunks=%lld assisted=%lld cpuOnly=%lld fallback=%lld fallbackPct=%.2f chunksSec=%.2f compress=%.2f decompress=%.2f verify=%.2f upload=%.2f download=%.2f workerUse=%.2f workerIdle=%.2f parserBusy=%.2f parserIdle=%.2f feedIdle=%.2f outputWait=%.2f waitGpu=%.2f held=%.2f MiBps=%.2f decodedBytes=%lld verifiedBytes=%lld completedBytes=%lld resultDepth=%lld resultFree=%lld resultUsed=%lld bufferWaitMs=%.2f inFlight=%lld batchesSec=%.2f latencyUs=%.2f jobsSec=%.2f decoderActive=%lld decoderUse=%.2f verifyQueue=%lld externalCpu=%.2f controller=%lld gainPct=%lld gpuDecodeMs=%.3f gpuHashMs=%.3f gpuTransferMs=%.3f concurrentCPU=%.2f residentQueue=%lld duty=%lld wimReaders=%lld wimResources=%lld fsReaders=%lld bufferedKiB=%lld bufferMiB=%lld capacityStops=%lld fsFiles=%lld applyJobs=%lld writeJobs=%lld\n",
             now,stop,cpu,gpu,ram,pressure,
             priv,proc,read<0?-1:read/1048576,write<0?-1:write/1048576,
             v[LV_TARGET],v[LV_WORKERS],v[LV_ACTIVE],v[LV_LANES],v[LV_BATCH],v[LV_DEC],
@@ -935,7 +935,8 @@ static DWORD WINAPI live_main(void *unused)
             v[LV_DEC_ACTIVE],share(d[LV_DEC_NS],ns*v[LV_DEC]),v[LV_VERIFY_Q],
             cpu<0 || proc<0?-1:cpu>proc?cpu-proc:0,v[LV_STATE],v[LV_GAIN],
             d[LV_VDEC]/1e6,d[LV_VHASH]/1e6,d[LV_VCOPY]/1e6,d[LV_VCPU]/scale,
-            v[LV_VQUEUE],v[LV_DUTY]);
+            v[LV_VQUEUE],v[LV_DUTY],v[LV_WIM_READERS],v[LV_WIM_DONE],v[LV_FS_DEPTH],
+            v[LV_FS_BYTES]/1024,v[LV_FS_LIMIT],v[LV_FS_BLOCKED],v[LV_FS_FILES],v[LV_APPLY_JOBS],v[LV_WRITE_JOBS]);
         fflush(stderr);
         last=now;cpu0=cpu1;
         if(stop)break;

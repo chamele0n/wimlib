@@ -13,7 +13,7 @@ function Invoke-ImageTool([string]$Name,[string[]]$Options){
         '"'+$_+'"'
     }) -join ' '
     foreach($k in @($si.EnvironmentVariables.Keys)){
-        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_APPLY_WORKERS','WIMLIB_CAPTURE_READERS'){$si.EnvironmentVariables.Remove($k)}
+        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_CAPTURE_MIB','WIMLIB_WIM_READERS','WIMLIB_FILE_GROUPS','WIMLIB_IO_ADAPTIVE','WIMLIB_APPLY_WORKERS','WIMLIB_CAPTURE_READERS'){$si.EnvironmentVariables.Remove($k)}
     }
     $si.EnvironmentVariables['WIMLIB_GPU_METRICS']='1'
     $si.EnvironmentVariables['WIMLIB_GPU_DEVICE']=$cfg.Device
@@ -23,20 +23,39 @@ function Invoke-ImageTool([string]$Name,[string[]]$Options){
     if($Name -eq 'Apply' -and $cfg.ApplyWorkers){
         $si.EnvironmentVariables['WIMLIB_APPLY_WORKERS']="$($cfg.ApplyWorkers)"
         $si.EnvironmentVariables['WIMLIB_GPU_PARALLEL_DECODE']='1'
-        $si.EnvironmentVariables['WIMLIB_GPU_DECODERS']="$($cfg.ApplyWorkers)"
+        $si.EnvironmentVariables['WIMLIB_GPU_DECODERS']="$([Math]::Min(16,[int]$cfg.ApplyWorkers))"
         $si.EnvironmentVariables['WIMLIB_GPU_DECODE_BATCH']='64'
     }
+    $publisher=$null
     try {
+        if($cfg.PSObject.Properties['AdaptiveIO'] -or ($cfg -is [hashtable] -and $cfg.ContainsKey('AdaptiveIO'))){
+            if($cfg.AdaptiveIO){$si.EnvironmentVariables['WIMLIB_IO_ADAPTIVE']='1'}
+            if($Name -in 'Capture','Direct'){
+                if($Name -eq 'Capture'){$si.EnvironmentVariables['WIMLIB_CAPTURE_MIB']="$($cfg.BufferMiB)"}
+                $si.EnvironmentVariables['WIMLIB_GPU_SLOTS']="$($cfg.Lanes)"
+            }
+            if($Name -in 'Apply','Direct'){$si.EnvironmentVariables['WIMLIB_WIM_READERS']="$($cfg.WimReaders)"}
+            if($cfg.Publish -and $Name -in 'Capture','Apply','Direct'){
+                . "$PSScriptRoot\..\WimPerfMon.ps1"
+                $publisher=New-WimPublisher "wim-$PID-$Name"
+                $phase=if($Name -eq 'Apply'){6}elseif($Options -contains '--gpu'){4}else{3}
+                $publisher.Begin($phase)
+                $si.EnvironmentVariables['WIMLIB_GPU_LIVE']='1'
+            }
+        }
         if(!$p.Start()){throw "Could not start $Name"}
         $stdout=$p.StandardOutput.ReadToEndAsync()
-        $stderr=$p.StandardError.ReadToEndAsync()
+        if($publisher){$stderr=$publisher.Read($p.StandardError)}else{$stderr=$p.StandardError.ReadToEndAsync()}
         $p.WaitForExit()
         $diag=$stderr.Result.Replace([string][char]0,'')
         [IO.File]::WriteAllText("$indexLog\$Name.err",$diag)
         [IO.File]::WriteAllText("$indexLog\$Name.out",$stdout.Result)
         if($p.ExitCode){throw "$Name failed ($($p.ExitCode)). See $indexLog\$Name.err"}
         return $diag
-    }finally{$p.Dispose()}
+    }finally{
+        if($publisher){if($publisher.Error){Write-Warning $publisher.Error};$publisher.Dispose()}
+        $p.Dispose()
+    }
 }
 function Get-SetupProperties($File,$Id,$Tag){
     $xmlPath="$indexLog\$Tag.xml"
@@ -111,6 +130,7 @@ function Expand-EditionTree($Tree){
 function Get-PristineParent {
     $base=Join-Path $cfg.CachePath "base-v1-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"
     if($cfg.ApplyWorkers){$base=Join-Path $cfg.CachePath "base-v83-$($cfg.ApplyWorkers)-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"}
+    if($cfg -is [hashtable] -and $cfg.ContainsKey('AdaptiveIO')){$base=Join-Path $cfg.CachePath "base-v84-$($cfg.ApplyWorkers)-$($cfg.WimReaders)-$($cfg.AdaptiveIO)-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"}
     $lock=[IO.File]::Open("$base.lock",'OpenOrCreate','ReadWrite','None')
     try {
         if(!(Test-Path -LiteralPath $base)){
@@ -150,6 +170,7 @@ function Invoke-EditionCapture($Tree){
         if($properties.ContainsKey($k)){$args82+="--image-property=$k=$($properties[$k])"}
     }
     $timer=[Diagnostics.Stopwatch]::StartNew()
+    if($cfg -is [hashtable] -and $cfg['AdaptiveIO']){$args82+='--adaptive-workers'}
     $diag=Invoke-ImageTool Capture $args82
     $seconds=$timer.Elapsed.TotalSeconds
     Write-EditionTiming "Capture $engine"

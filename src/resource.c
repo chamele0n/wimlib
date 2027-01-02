@@ -25,6 +25,9 @@
 #  include "config.h"
 #endif
 
+#ifdef _WIN32
+#include "wimlib/win32_common.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -1404,6 +1407,10 @@ oom:
  * to an error reading the data or due to an error status being returned by any
  * of the callback functions.
  */
+#ifdef _WIN32
+#include "wim_input84.h"
+#endif
+
 int
 read_blob_list(struct list_head *blob_list, size_t list_head_offset,
 	       const struct read_blob_callbacks *cbs, int flags)
@@ -1438,6 +1445,10 @@ read_blob_list(struct list_head *blob_list, size_t list_head_offset,
 		sink_cbs = (struct read_blob_callbacks *)cbs;
 	}
 
+#ifdef _WIN32
+	if (input84_process(blob_list, list_head_offset, sink_cbs, flags, &ret))
+		return ret;
+#endif
 	for (cur = blob_list->next, next = cur->next;
 	     cur != blob_list;
 	     cur = next, next = cur->next)

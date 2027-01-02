@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$Instance,[ValidateSet('Overview','Pipeline','Throughput','Buffers','Adaptive','Verification')][string]$View='Overview')
+param([string]$Instance,[ValidateSet('Overview','Pipeline','Throughput','Buffers','Adaptive','Filesystem','Verification')][string]$View='Overview')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\WimPerfMon.ps1"
 if([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA'){throw 'Run in Windows PowerShell with -STA.'}
@@ -48,6 +48,7 @@ try{
     $form.Show()
     $monitor=$chart.MonitorObject()
     $keys=switch($View){
+        'Filesystem' {$script:FsCounters.Keys}
         'Buffers' {'resultDepth','resultFree','resultUsed','bufferWaitMs','inFlight','batchesSec','latencyUs','jobsSec'}
         'Verification' {'gpu','ram','vram','duty','residentQueue','gpuDecodeMs','gpuHashMs','gpuTransferMs','concurrentCPU','verify'}
         'Adaptive' {'workers','externalCpu','controller','gainPct','decoderActive','decoderUse','verifyQueue'}
@@ -56,7 +57,9 @@ try{
         default {'phase','cpu','processCpu','gpu','ram','vram','workers','MiBps','verify'}
     }
     foreach($key in $keys){
-        $path=if($script:VerifyCounters.Contains($key)){
+        $path=if($script:FsCounters.Contains($key)){
+            "\$script:FsCategory($Instance)\$($script:FsCounters[$key])"
+        }elseif($script:VerifyCounters.Contains($key)){
             "\$script:VerifyCategory($Instance)\$($script:VerifyCounters[$key])"
         }elseif($script:PipelineCounters.Contains($key)){
             "\$script:PipelineCategory($Instance)\$($script:PipelineCounters[$key])"

@@ -1,4 +1,4 @@
-# V8.3 parallel ISO servicing preview
+# V8.4 parallel ISO servicing preview
 
 Use elevated 64-bit Windows PowerShell 5.1, local NTFS scratch storage and the
 Windows ADK Deployment Tools (Oscdimg). Keep the iso folder and WimAdaptive.ps1
@@ -42,7 +42,7 @@ including inventory to identify deferred work. Neither trial builds an ISO.
 
 Extract the complete source tree. With the existing MSYS2 CLANG64 setup run
 
-    Set-Location "$HOME\Desktop\wimlib-v8.3"
+    Set-Location "$HOME\Desktop\wimlib-v8.4"
     .\Build-Windows.ps1 -Package
     .\Test-WimRelease.ps1 -RequireGpu
     .\tests\edition-scheduler.ps1
@@ -51,7 +51,70 @@ Extract the complete source tree. With the existing MSYS2 CLANG64 setup run
 The scheduler test deliberately prints worker failure and missing-counter
 warnings. The handoff test starts two PowerShell processes using text fixtures.
 
-## V8.3 queue comparison
+## V8.4 direct export and adaptive I/O
+
+Use elevated Windows PowerShell 5.1. Build first, then run the release test
+with -RequireGpu -TestQueues. Register the extra category once with
+.\WimPerfMon.ps1 -Install. Existing categories remain in place.
+
+    $quick = @{ SourceWim='E:\sources\install.wim'; Index=2; Threads=20 }
+    foreach($n in 0,4){
+        .\iso\Test-DirectWim.ps1 @quick -WimReaders $n -PublishCounters -DiscardOutputWim
+    }
+    .\iso\Test-EditionRoundTrip.ps1 @quick -CaptureEngine GPU -Adaptive -PublishCounters
+
+The first pair uses the same existing export path, LZX level 50 and OpenCL.
+Zero selects the ordinary input path. Check Queued and Logs\Direct.err.
+Use -Engine CPU for a CPU control or -CompressionLevel 35 through 100 to
+vary LZX effort. Verification runs independently on CPU. ExportSec includes
+publisher setup when enabled. No mount, expanded tree, CU installation or
+ISO creation occurs during direct export. It copies only the selected index.
+Compare the round trip separately against the V8.3 settings below.
+
+WIMLIB_WIM_READERS enables up to 16 Windows file handles. The bounded queue
+uses up to 256 KiB of payload per reader. Eligible raw and 32 KiB LZX
+resources are read and decoded by CPU tasks. Use [input84] workerNs for
+those tasks. Main-thread readNs and decodeNs exclude their work. The caller hashes and delivers
+data in order to extraction or compression. Larger resources drain the queue
+and retain normal processing. Solid, recovery, pipable and mixed-source lists
+use the standard reader. There is no GPU DMA or CAB servicing in this path.
+
+For ApplyCapture or VirtualDisk, -Adaptive enables grouped plain-file creation,
+adaptive apply concurrency and capture reader, payload and compressor tuning.
+Default ceilings with this switch are 8 apply workers, 4 fixed WIM readers,
+32 capture readers, 256 MiB capture payload and 3 GPU lanes. Override with
+-ApplyWorkers, -WimReaders, -CaptureReaders, -CaptureBufferMiB (32 to 512)
+and -GpuLanes (1 to 8). Explicit zero disables the corresponding reader or
+apply queue. The full ISO workflow divides a 512 MiB payload ceiling across
+possible simultaneous captures. Other compressor and driver allocations are
+additional. The scheduler for concurrent editions remains separate.
+
+The adaptive buffer starts at up to 64 MiB. Repeated budget stalls with
+ordered wait and headroom permit growth. Three consecutive high RAM samples
+at 75 percent halve the budget. Existing requests finish. Trials that lose
+over ten percent of the smoothed processing rate roll back after three windows.
+For native tools use WIMLIB_IO_ADAPTIVE=1, WIMLIB_CAPTURE_MIB and
+WIMLIB_GPU_SLOTS alongside reader limits and --adaptive-workers.
+
+Use .\Show-WimPerfMon.ps1 -View Filesystem during an active phase. Each
+child gets a separate instance. Apply is phase 6. Inspect [input84], [scan84],
+[capture84] and linkedGroups in the logs. Keep a verified output for boot
+testing. -DiscardOutputWim deletes only the new standalone output WIM after
+verification. Expanded trees, VHDX files, logs and old test runs stay intact.
+
+    .\iso\Get-WimTestArtifacts.ps1 | Sort-Object GiB -Descending | Select-Object -First 30
+
+This inventory skips reparse points and expanded trees. It may include
+source media and parent disks. It never deletes files.
+
+### Fork references
+
+- [jkj range I/O](https://github.com/jkj/wimlib/blob/ab1085a2b64832b5695f5ca9412cd24d6c8aa678/include/wimlib.h) informed the private reader design.
+- [jclab-joseph](https://github.com/jclab-joseph/wimlib/commit/9a1e35d5a24d6550779d903d5509138906aa8ec7) identified MinGW wildcard expansion.
+- [cruz-jordan](https://github.com/cruz-jordan/wimlib/blob/2a0c0d7ad70ed730f782a86103e9ff569211dcb6/README.FORK.md) inspired exposing compression effort and checking image XML.
+- [elasota CAB work](https://github.com/elasota/wimlib/commit/d697387942f31104607d6b546b0e635706b9ed37) informed E8 boundary tests. Independent WIM blocks retain the existing signed translation logic and dictionary reset.
+
+## V8.3 baseline settings in V8.4
 
 Use fresh output on a trusted local NTFS volume. After building, run these
 in elevated 64-bit Windows PowerShell. Use the same unmodified source as
@@ -79,15 +142,15 @@ WIMLIB_CAPTURE_READERS and WIMLIB_APPLY_WORKERS. The PowerShell worker also
 enables parallel LZX decode for the apply child when ApplyWorkers is nonzero.
 GPU acceleration stays in capture. Apply uses CPU and filesystem workers.
 
-- CaptureReaders (1-16) caps concurrent read/hash requests per capture.
+- CaptureReaders (1-64) caps concurrent read/hash requests per capture.
   Start at up to four. Grow by two after two one-second windows with over
   5% ordered read wait, CPU below 85% and RAM below 70%. Halve after three
   consecutive readings at 75% RAM or 90% CPU. Sample at ordered completions.
-  Up to 64 MiB of queued input per capture, excluding compressor memory.
+  By default 64 MiB of queued input per capture, excluding compressor memory.
   Streams over 8 MiB, EFS, snapshots and allocation failures use normal
   reads. No new queue for solid, pipable or mixed WIM inputs. Compression
   can still reread incompressible streams when rewriting them uncompressed.
-- ApplyWorkers (2-8) caps creation and metadata jobs per batch. Keep hard
+- ApplyWorkers (2-24) caps creation and metadata jobs per batch. Keep hard
   links, explicit short-name creation, reparse points and encrypted entries
   ordered. Serialize siblings during creation and apply directory metadata
   in reverse order. Up to four copied writes can overlap decoding for
@@ -98,7 +161,7 @@ GPU acceleration stays in capture. Apply uses CPU and filesystem workers.
   A smaller dedupNs alone does not prove a faster build. Check actual queue
   coverage, WIM verification, edition identity and boot before deployment.
 
-## V8.3 preflight without installing updates
+## V8.4 preflight without installing updates
 
 After building, use a mounted source ISO or a local original WIM. Confirm
 the source index. Run one trial at a time. These retain the applied tree or
@@ -138,7 +201,7 @@ for other media. Leave component cleanup off for this test.
         WorkRoot = 'C:\WimTest\IsoServicing'
         KeepIndex = 2,4
         ExpectedRollupBuild = 9625
-        WimlibPath = "$PWD\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe"
+        WimlibPath = "$PWD\wimlib-1.14.5-gpu-v8.4-windows-x86_64-bin\wimlib-imagex.exe"
         V7Threads = 20
         ForceV7Output = $true
         NoProfileCache = $true

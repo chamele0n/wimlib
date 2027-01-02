@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.3-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.4-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$WorkRoot=$env:TEMP,
     [switch]$TestQueues,
     [switch]$RequireGpu
@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 $Exe=(Get-Item -LiteralPath $Exe).FullName
 if($TestQueues -and !$PSBoundParameters.ContainsKey('WorkRoot')){$WorkRoot="$env:SystemDrive\WimTest\Release"}
 [void](New-Item -ItemType Directory -Force -Path $WorkRoot)
-$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim83-'+[guid]::NewGuid().ToString('N')))).FullName
+$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim84-'+[guid]::NewGuid().ToString('N')))).FullName
 Write-Host "Smoke test data and logs in $root"
 function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFailure) {
     $start=New-Object System.Diagnostics.ProcessStartInfo
@@ -21,10 +21,13 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
     $start.RedirectStandardError=$true
     $start.RedirectStandardOutput=$true
     foreach($k in @($start.EnvironmentVariables.Keys)){
-        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_CAPTURE_READERS','WIMLIB_APPLY_WORKERS'){$start.EnvironmentVariables.Remove($k)}
+        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_IO_ADAPTIVE','WIMLIB_WIM_READERS','WIMLIB_CAPTURE_MIB','WIMLIB_FILE_GROUPS','WIMLIB_CAPTURE_READERS','WIMLIB_APPLY_WORKERS'){$start.EnvironmentVariables.Remove($k)}
     }
+    if($TestQueues){$start.EnvironmentVariables['WIMLIB_IO_ADAPTIVE']='1'}
+    if($Name -eq 'cpu-direct'){$start.EnvironmentVariables['WIMLIB_WIM_READERS']='4'}
     if($TestQueues -and $Name -like '*-capture'){$start.EnvironmentVariables['WIMLIB_CAPTURE_READERS']='8'}
     if($TestQueues -and $Name -like '*-apply'){
+        $start.EnvironmentVariables['WIMLIB_WIM_READERS']='4'
         $start.EnvironmentVariables['WIMLIB_APPLY_WORKERS']='4'
         $start.EnvironmentVariables['WIMLIB_GPU_PARALLEL_DECODE']='1'
         $start.EnvironmentVariables['WIMLIB_GPU_DECODERS']='4'
@@ -49,9 +52,10 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
         if($TestQueues -and $Name -like '*-capture' -and $text -notmatch '\[capture83\] files=[1-9]\d* .*skipped=[1-9]\d* .*peak=[2-9]'){
             throw "Missing queued capture or duplicate skip in $root\$Name.err"
         }
-        if($TestQueues -and $Name -like '*-apply' -and ($text -notmatch 'asyncWrites=[1-9]' -or $text -notmatch 'phase=2 queued=[1-9]')){
+        if($TestQueues -and $Name -like '*-apply' -and ($text -notmatch '\[input84\] readers=\d+ queued=[1-9]' -or $text -notmatch 'asyncWrites=[1-9]' -or $text -notmatch 'phase=2 queued=[1-9]')){
             throw "Missing apply work in $root\$Name.err"
         }
+        if($Name -eq 'cpu-direct' -and $text -notmatch '\[input84\] readers=\d+ queued=[1-9]'){throw 'Direct reader inactive'}
         Write-Host "Passed $Name"
     } finally {$proc.Dispose()}
 }
@@ -71,6 +75,12 @@ if($TestQueues){
     [IO.File]::WriteAllBytes("$root\source\empty.bin",[byte[]]@())
     $big=New-Object byte[] (1MB+17)
     $rng.NextBytes($big)
+    foreach($len in 32767,32768,32769,65541){
+        $edge=New-Object byte[] $len
+        for($i=0;$i -lt $len;$i+=17){$edge[$i]=232}
+        $edge[$len-1]=232
+        [IO.File]::WriteAllBytes("$root\source\edge-$len.bin",$edge)
+    }
     [IO.File]::WriteAllBytes("$root\source\nested\large.bin",$big)
 }
 $cases=@('cpu','fallback')
@@ -96,6 +106,10 @@ foreach($mode in $cases){
     foreach($file in Get-ChildItem -LiteralPath $source.FullName -File){
         if((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath "$root\out-$mode\$($file.Name)").Hash){throw "$mode mismatch $file"}
     }
+}
+if($TestQueues){
+    Invoke-ReleaseCase cpu-direct @('export',('"\\?\'+$root+'\cpu.wim"'),'1','direct.wim','--recompress','--compress=LZX:50','--chunk-size=32768','--cpu-only','--threads=4')
+    Invoke-ReleaseCase cpu-direct-verify @('verify','direct.wim','--cpu-only')
 }
 Invoke-ReleaseCase unsupported-check @('verify','cpu.wim','--gpu-crosscheck') -ExpectFailure
 Invoke-ReleaseCase conflicting-flags @('verify','cpu.wim','--cpu-only','--gpu') -ExpectFailure

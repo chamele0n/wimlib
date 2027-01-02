@@ -64,6 +64,7 @@ static int write83_submit(struct write83_queue *q, HANDLE file, const void *p,
 	s->offset = offset;
 	q->count++;
 	q->submitted++;
+	LIVE_ADD(LV_WRITE_JOBS, 1);
 	SubmitThreadpoolWork(s->work);
 	return 0;
 }

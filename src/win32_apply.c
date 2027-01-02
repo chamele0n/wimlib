@@ -45,6 +45,7 @@
 #include "wimlib/xattr.h"
 #include "wimlib/xml.h"
 #include "gpu_io.h"
+#include "io_control84.h"
 #include "lzx_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -209,14 +210,17 @@ get_vol_flags(const wchar_t *target, DWORD *vol_flags_ret,
 	      bool *short_names_supported_ret)
 {
 	wchar_t filesystem_name[MAX_PATH + 1];
-	wchar_t drive[4];
+	wchar_t drive[4], root[MAX_PATH + 1];
 	wchar_t *volume = NULL;
 
 	*vol_flags_ret = 0;
 	*short_names_supported_ret = false;
 
 	drive[0] = get_drive_letter(target);
-	if (drive[0]) {
+	/* Resolve mounted folders and volume GUIDs on the actual target. */
+	if (GetVolumePathNameW(target, root, ARRAY_LEN(root)))
+		volume = root;
+	else if (drive[0]) {
 		drive[1] = L':';
 		drive[2] = L'\\';
 		drive[3] = L'\0';

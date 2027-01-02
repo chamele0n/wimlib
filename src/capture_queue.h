@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <wchar.h>
 
-#define CAP83_MAX 16
+#define CAP83_MAX 64
 #define CAP83_BYTES (64u << 20)
 struct capture83_slot {
 	PTP_WORK work;
@@ -57,22 +57,7 @@ static void CALLBACK capture83_task(PTP_CALLBACK_INSTANCE instance, void *arg,
 	}
 }
 
-/* GetSystemTimes counts idle time in kernel time. */
-static int capture83_cpu(u64 *last_total, u64 *last_idle)
-{
-	FILETIME idle, kernel, user;
-	ULARGE_INTEGER i, k, u;
-	if (!GetSystemTimes(&idle, &kernel, &user))
-		return -1;
-	memcpy(&i, &idle, sizeof(i));
-	memcpy(&k, &kernel, sizeof(k));
-	memcpy(&u, &user, sizeof(u));
-	u64 total = k.QuadPart + u.QuadPart;
-	u64 interval = total - *last_total, rest = i.QuadPart - *last_idle;
-	*last_total = total;
-	*last_idle = i.QuadPart;
-	return interval && rest <= interval ? (int)(100 * (interval - rest) / interval) : -1;
-}
+#include "io_control84.h"
 
 static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
 			  const struct read_blob_callbacks *cbs)
@@ -87,6 +72,19 @@ static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
 	int ret = 0;
 	u64 last_total = 0, last_idle = 0;
 	unsigned hot = 0;
+	const char *hint = getenv("WIMLIB_CAPTURE_MIB");
+	unsigned long ceiling = hint ? strtoul(hint, NULL, 10) : 64;
+	if (ceiling < 32 || ceiling > 512)
+		ceiling = 64;
+	bool adapt = getenv("WIMLIB_IO_ADAPTIVE") &&
+		     !strcmp(getenv("WIMLIB_IO_ADAPTIVE"), "1");
+	u64 cap = ceiling << 20, budget = adapt ? min(cap, (u64)CAP83_BYTES) : cap;
+	u64 stops = 0, previous_stops = 0, previous_files = 0, previous_bytes = 0;
+	unsigned saturated = 0, trial = 0, old_depth = 0, cooldown = 0;
+	u64 old_budget = 0;
+	double baseline = 0, score = 0;
+	LIVE_SET(LV_FS_LIMIT, budget >> 20);
+	LIVE_SET(LV_FS_DEPTH, depth);
 	capture83_cpu(&last_total, &last_idle);
 
 	while (cur != list || count) {
@@ -95,15 +93,20 @@ static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
 							      write_blobs_list);
 			struct capture83_slot *s = &q[(head + count) % CAP83_MAX];
 			if (!b->unhashed || b->blob_location != BLOB_IN_WINDOWS_FILE ||
-			    !win83_can_buffer(b->windows_file) || b->size > (8u << 20) ||
-			    b->size + bytes > CAP83_BYTES)
+			    !win83_can_buffer(b->windows_file) || b->size > (8u << 20))
 				break;
+			if (b->size + bytes > budget) {
+				stops++;
+				LIVE_ADD(LV_FS_BLOCKED, 1);
+				break;
+			}
 			if (!s->work)
 				s->work = CreateThreadpoolWork(capture83_task, s, NULL);
 			if (!s->work || !(s->data = MALLOC(b->size)))
 				break;
 			s->blob = b;
 			bytes += b->size;
+			LIVE_SET(LV_FS_BYTES, bytes);
 			peak_bytes = max(peak_bytes, bytes);
 			cur = cur->next;
 			count++;
@@ -134,9 +137,11 @@ static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
 		if ((ret = s->status))
 			break;
 		files++;
+		LIVE_ADD(LV_FS_FILES, 1);
 		reads += s->read_ns;
 		hashes += s->hash_ns;
 		bytes -= b->size;
+		LIVE_SET(LV_FS_BYTES, bytes);
 		buffered += b->size;
 		b->corrupted = 0;
 		ctx->prepared_hash = s->digest;
@@ -169,16 +174,52 @@ static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
 			low = valid && cpu >= 0 && cpu < 85 && m.dwMemoryLoad < 70 &&
 				window_wait > (now - tick) / 20 ? low + 1 : 0;
 			unsigned before = depth;
+			u64 before_budget = budget;
+			bool blocked = stops - previous_stops >= 2;
+			saturated = blocked && low ? saturated + 1 : 0;
+			/* Smoothed score gives small streams a fixed scheduling cost. */
+			double rate = ((buffered - previous_bytes) +
+					4096.0 * (files - previous_files)) / (now - tick);
+			score = score ? (score + rate) / 2 : rate;
+			previous_bytes = buffered;
+			previous_files = files;
+			previous_stops = stops;
+			if (cooldown)
+				cooldown--;
 			if (high >= 3 || hot >= 3) {
 				depth = max(1u, depth / 2);
+				if (adapt && high >= 3)
+					budget = max(32ULL << 20, budget / 2);
+				trial = 0;
+				cooldown = 3;
 				high = hot = 0;
-			} else if (low >= 2) {
-				depth = min(limit, depth + 2);
+			} else if (trial) {
+				if (!--trial && score < baseline * 0.90) {
+					depth = old_depth;
+					budget = old_budget;
+					cooldown = 5;
+				}
+			} else if (low >= 2 && !cooldown) {
+				if (adapt && saturated >= 2 && budget < cap &&
+				    m.ullAvailPhys > 2 * cap + (256ULL << 20)) {
+					budget = min(cap, budget + max(32ULL << 20, budget / 2));
+					saturated = 0;
+				} else if (!adapt || !blocked) {
+					depth = min(limit, depth + (adapt ? max(2u, depth / 2) : 2u));
+				}
+				if (adapt && (depth != before || budget != before_budget)) {
+					old_depth = before;
+					old_budget = before_budget;
+					baseline = score;
+					trial = 3;
+				}
 				low = 0;
 			}
-			if (before != depth)
-				fwprintf(stderr, L"[capture83] depth=%u cpu=%d ram=%lu\n",
-					 depth, cpu, (unsigned long)m.dwMemoryLoad);
+			LIVE_SET(LV_FS_LIMIT, budget >> 20);
+			LIVE_SET(LV_FS_DEPTH, depth);
+			if (before != depth || budget != before_budget)
+				fwprintf(stderr, L"[capture84] depth=%u cpu=%d ram=%lu budgetMiB=%llu stops=%llu\n",
+					 depth, cpu, (unsigned long)m.dwMemoryLoad, budget >> 20, stops);
 			tick = now;
 			window_wait = 0;
 		}
@@ -190,6 +231,8 @@ static int capture83_read(struct list_head *list, struct write_blobs_ctx *ctx,
 		}
 		FREE(q[i].data);
 	}
+	LIVE_SET(LV_FS_BYTES, 0);
+	fwprintf(stderr, L"[capture84] capacityStops=%llu finalMiB=%llu\n", stops, budget >> 20);
 	fwprintf(stderr, L"[capture83] files=%llu bytes=%llu skipped=%llu serial=%llu "
 		 L"peak=%u peakBytes=%llu readWorkerNs=%llu hashWorkerNs=%llu "
 		 L"orderedReadWaitNs=%llu status=%d\n", files, buffered, skipped,

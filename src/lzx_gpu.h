@@ -4,7 +4,7 @@
 struct gpu_search;
 struct wimlib_compressor;
 #define WGPU_MAX_BATCH 2048
-#define WGPU_MAX_SLOTS 3
+#define WGPU_MAX_SLOTS 8
 #define WGPU_CAP 32768u
 #define WGPU_RESULT (3u*WGPU_CAP+WGPU_CAP/128u)
 struct wgpu_metrics {

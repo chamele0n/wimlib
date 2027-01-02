@@ -2,7 +2,7 @@
  * Included after the Win32 apply functions. Jobs have private NT path,
  * printable path and IO_STATUS_BLOCK storage. Progress stays on the caller.
  */
-#define APPLY83_MAX 8
+#define APPLY83_MAX 24
 enum apply83_phase { DIR83, FILE83, META83 };
 struct apply83_job {
 	struct win32_apply_ctx local;
@@ -42,6 +42,17 @@ static int apply83_finish(struct win32_apply_ctx *ctx, struct wim_dentry *d,
 				 report_file_created(&ctx->common);
 }
 
+/* Create an inode and all its aliases as one unit. A short-name conflict
+ * can rename another entry, so keep those groups behind a barrier. */
+static bool apply84_plain_group(const struct wim_inode *inode)
+{
+	const struct wim_dentry *alias;
+	inode_for_each_extraction_alias(alias, inode)
+		if (dentry_has_short_name(alias))
+			return false;
+	return true;
+}
+
 static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx,
 			     unsigned limit, enum apply83_phase phase)
 {
@@ -49,6 +60,15 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 	struct list_head *cur = phase == META83 ? list->prev : list->next;
 	unsigned queued = 0, parallel = 0, serial = 0;
 	int ret = 0;
+	bool adapt = getenv("WIMLIB_IO_ADAPTIVE") &&
+		     !strcmp(getenv("WIMLIB_IO_ADAPTIVE"), "1");
+	bool groups = adapt || (getenv("WIMLIB_FILE_GROUPS") &&
+			!strcmp(getenv("WIMLIB_FILE_GROUPS"), "1"));
+	unsigned target = adapt ? min(4u, limit) : limit;
+	unsigned high = 0, low = 0, linked = 0;
+	u64 tick = wgpu_now(), total = 0, idle = 0;
+	if (adapt)
+		capture83_cpu(&total, &idle);
 
 	if (limit > 1 && limit <= APPLY83_MAX &&
 	    !(ctx->common.extract_flags & (WIMLIB_EXTRACT_FLAG_WIMBOOT | COMPACT_FLAGS)))
@@ -85,11 +105,13 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 				cur = cur->next;
 				continue;
 			}
-			barrier = dentry_is_root(d) || inode->i_nlink != 1 ||
+			bool group = phase == FILE83 && groups &&
+				(d != inode_first_extraction_dentry(inode) || apply84_plain_group(inode));
+			barrier = dentry_is_root(d) || (!group && inode->i_nlink != 1) ||
 				(inode->i_attributes & (FILE_ATTRIBUTE_REPARSE_POINT |
 							FILE_ATTRIBUTE_ENCRYPTED)) ||
 				(phase == META83 ? dir : dentry_has_short_name(d));
-			if (!barrier && phase != META83) {
+			if (!barrier && phase != META83 && !group) {
 				/* No pending parent or sibling name operations. */
 				for (unsigned i = 0; i < queued; i++) {
 					struct wim_dentry *other = jobs[i].entry;
@@ -98,7 +120,10 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 						barrier = true;
 				}
 			}
-			if (!barrier && queued < limit) {
+			if (!barrier && queued < target) {
+				if (group && inode->i_nlink > 1 && d == inode_first_extraction_dentry(inode))
+					linked++;
+				LIVE_ADD(LV_APPLY_JOBS, 1);
 				struct apply83_job *j = &jobs[queued++];
 				j->entry = d;
 				SubmitThreadpoolWork(j->work);
@@ -115,6 +140,21 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 			}
 			parallel += queued;
 			queued = 0;
+			if (adapt && wgpu_now() - tick >= 1000000000ULL) {
+				MEMORYSTATUSEX m = { .dwLength = sizeof(m) };
+				int cpu = capture83_cpu(&total, &idle);
+				bool valid = GlobalMemoryStatusEx(&m) && cpu >= 0;
+				high = valid && (cpu >= 90 || m.dwMemoryLoad >= 75) ? high + 1 : 0;
+				low = valid && cpu < 80 && m.dwMemoryLoad < 70 ? low + 1 : 0;
+				if (high >= 3) {
+					target = max(1u, target / 2);
+					high = 0;
+				} else if (low >= 2) {
+					target = min(limit, target + 2);
+					low = 0;
+				}
+				tick = wgpu_now();
+			}
 		} else if (d) {
 			ret = apply83_finish(ctx, d, phase, apply83_one(ctx, d, phase));
 			serial++;
@@ -123,8 +163,8 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 		if (ret)
 			break;
 	}
-	fwprintf(stderr, L"[apply83] phase=%u queued=%u serial=%u\n",
-		 (unsigned)phase, parallel, serial);
+	fwprintf(stderr, L"[apply83] phase=%u queued=%u serial=%u linkedGroups=%u finalWorkers=%u\n",
+		 (unsigned)phase, parallel, serial, linked, target);
 	goto done;
 original:
 	ret = phase == DIR83 ? create_directories(list, ctx) :

@@ -55,6 +55,9 @@
 
 #include "wimlib/alloca.h"
 #include "wimlib/assert.h"
+#include "lzx_gpu.h"
+#include <stdio.h>
+#include <wchar.h>
 #include "wimlib/blob_table.h"
 #include "wimlib/dentry.h"
 #include "wimlib/encoding.h"
@@ -837,7 +840,14 @@ execute_add_command(struct update_command_journal *j,
 
 	if (WIMLIB_IS_WIM_ROOT_PATH(wim_target_path))
 		params.add_flags |= WIMLIB_ADD_FLAG_ROOT;
+#ifdef _WIN32
+	u64 scan_start = wgpu_now();
+#endif
 	ret = (*scan_tree)(&branch, fs_source_path, &params);
+#ifdef _WIN32
+	if (wgpu_metrics_enabled())
+		fwprintf(stderr, L"[scan84] treeNs=%llu status=%d\n", wgpu_now() - scan_start, ret);
+#endif
 	if (ret)
 		goto out_destroy_config;
 
