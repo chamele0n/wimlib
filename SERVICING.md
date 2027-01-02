@@ -1,4 +1,4 @@
-# V8.4 parallel ISO servicing preview
+# V8.5 parallel ISO servicing preview
 
 Use elevated 64-bit Windows PowerShell 5.1, local NTFS scratch storage and the
 Windows ADK Deployment Tools (Oscdimg). Keep the iso folder and WimAdaptive.ps1
@@ -42,7 +42,7 @@ including inventory to identify deferred work. Neither trial builds an ISO.
 
 Extract the complete source tree. With the existing MSYS2 CLANG64 setup run
 
-    Set-Location "$HOME\Desktop\wimlib-v8.4"
+    Set-Location "$HOME\Desktop\wimlib-v8.5"
     .\Build-Windows.ps1 -Package
     .\Test-WimRelease.ps1 -RequireGpu
     .\tests\edition-scheduler.ps1
@@ -51,7 +51,86 @@ Extract the complete source tree. With the existing MSYS2 CLANG64 setup run
 The scheduler test deliberately prints worker failure and missing-counter
 warnings. The handoff test starts two PowerShell processes using text fixtures.
 
-## V8.4 direct export and adaptive I/O
+## V8.5 filesystem comparison
+
+Use a new source directory and elevated x64 Windows PowerShell 5.1.
+Existing PerfMon registrations from V8.4 are compatible. The commands below
+assume the same Server 2019 media on E and a fresh PowerShell session.
+
+    Set-Location "$HOME\Desktop\wimlib-v8.5"
+    .\Build-Windows.ps1 -Package
+    .\Test-WimRelease.ps1 -RequireGpu -TestQueues
+
+    $case85 = @{
+        SourceWim = 'E:\sources\install.wim'
+        Index = 2
+        Threads = 20
+        Mode = 'ApplyCapture'
+        CaptureEngine = 'GPU'
+        WimReaders = 8
+        ApplyWorkers = 8
+        CaptureReaders = 16
+        CaptureBufferMiB = 64
+        PublishCounters = $true
+        DiscardOutputWim = $true
+    }
+    .\iso\Test-EditionRoundTrip.ps1 @case85
+    .\iso\Test-EditionRoundTrip.ps1 @case85 -PipelineApply -ReadyCapture
+    .\iso\Test-EditionRoundTrip.ps1 @case85 -PipelineApply -ReadyCapture -AsyncCapture
+    .\iso\Test-EditionRoundTrip.ps1 @case85 -PipelineApply -ReadyCapture -AsyncCapture -GpuApply
+
+Run the first pair first. The stages are timed separately. Use the third
+and fourth runs to isolate completion ports and GPU decode. Keep the same
+source and telemetry settings. The test retains a separate expanded Windows
+tree per run even when it discards the WIM. Check free space between runs.
+Do not reuse a VHDX base for an apply timing comparison.
+
+Compare total Apply, Capture and TotalSec in each Logs\RoundTrip85.csv.
+File creation and metadata work migrates into dataNs during pipelining.
+Worker durations overlap. A drop in filesNs alone is insufficient evidence.
+Record the printed run directories for any follow-up. A V8.3 rerun can wait
+until V8.5 controls show a repeatable slowdown.
+
+- -PipelineApply schedules complete, hash-checked, single-target unnamed
+  streams up to 1 MiB. Ordinary jobs create and write with one synchronous
+  handle, closes it and reopens for metadata. Use a fresh empty target.
+  A collision fails deferred creation. Explicit DOS names are created serially
+  before data extraction. Eligible workers reopen these files for writes and
+  metadata. The precreated count is included in scheduled. Hard links,
+  ADS, reparse and encrypted entries, sparse and
+  compressed files and larger streams retain the established path. The final
+  directory pass waits for all jobs. Up to 16 jobs share a 16 MiB payload pool.
+  Progress for deferred entries counts admission during file structure setup.
+- -ReadyCapture selects a completed independent file before a slow one.
+  After two reader windows the oldest file has priority. Non-solid WIM resource
+  order and exact output bytes can vary. Compare extracted content and verify.
+- -AsyncCapture uses Windows threadpool I/O for eligible NT handles. Failed
+  submissions or incomplete reads use the regular reader. Check [capture85]
+  async, bypass, maxWaitNs and reads10ms / reads100ms. -FixedReaders starts
+  at the requested count and retains CPU and memory pressure protection.
+- -GpuApply uses the OpenCL LZX kernel for selected full 32 KiB batches,
+  with feedback from the verification duty controller. Unsupported batches
+  retry on CPU. Three device failures disable further attempts in that apply.
+  Host digest mismatches fail extraction. Check [decode85] gpuChunks.
+  CaptureEngine applies only to compression. Omit -GpuApply for CPU apply.
+- -RangeKiB accepts 256 (default), 512, 1024, 2048 or 4096 on the round trip,
+  full recapture builds and Test-DirectWim.ps1. Each reader owns a buffer
+  of this size. Larger ranges move more work into CPU reader threads and
+  can reduce GPU eligibility. Test separately with -RangeKiB 1024.
+- Use -AdaptiveApply, -AdaptiveReaders or -AdaptiveCompression separately.
+  -Adaptive enables all three unless explicitly overridden. -FileGroups
+  separately enables parallel creation of eligible hard-link groups.
+  This option stays off by default following the V8.4 slowdown.
+
+Native child settings are WIMLIB_PIPE_APPLY, WIMLIB_FILE_GROUPS,
+WIMLIB_READY_CAPTURE, WIMLIB_ASYNC_CAPTURE, WIMLIB_FIXED_READERS and
+WIMLIB_RANGE_KIB. GPU apply also requires WIMLIB_GPU_APPLY,
+WIMLIB_GPU_RESIDENT and WIMLIB_GPU_PARALLEL_DECODE enabled. Use the scripts
+to scope these settings to the correct child. In full builds choose
+ApplyCapture or VirtualDisk. DISM still installs packages. Mount mode
+does not use this filesystem pipeline.
+
+## V8.5 direct export and adaptive I/O
 
 Use elevated Windows PowerShell 5.1. Build first, then run the release test
 with -RequireGpu -TestQueues. Register the extra category once with
@@ -72,17 +151,17 @@ ISO creation occurs during direct export. It copies only the selected index.
 Compare the round trip separately against the V8.3 settings below.
 
 WIMLIB_WIM_READERS enables up to 16 Windows file handles. The bounded queue
-uses up to 256 KiB of payload per reader. Eligible raw and 32 KiB LZX
+defaults to 256 KiB of payload per reader. Eligible raw and 32 KiB LZX
 resources are read and decoded by CPU tasks. Use [input84] workerNs for
 those tasks. Main-thread readNs and decodeNs exclude their work. The caller hashes and delivers
 data in order to extraction or compression. Larger resources drain the queue
 and retain normal processing. Solid, recovery, pipable and mixed-source lists
 use the standard reader. There is no GPU DMA or CAB servicing in this path.
 
-For ApplyCapture or VirtualDisk, -Adaptive enables grouped plain-file creation,
-adaptive apply concurrency and capture reader, payload and compressor tuning.
-Default ceilings with this switch are 8 apply workers, 4 fixed WIM readers,
-32 capture readers, 256 MiB capture payload and 3 GPU lanes. Override with
+For ApplyCapture or VirtualDisk, -Adaptive enables adaptive apply concurrency
+and capture reader, payload and compressor tuning. Default ceilings with
+this switch are 8 apply workers, 8 WIM readers, 16 capture readers,
+128 MiB capture payload and 3 GPU lanes. Override with
 -ApplyWorkers, -WimReaders, -CaptureReaders, -CaptureBufferMiB (32 to 512)
 and -GpuLanes (1 to 8). Explicit zero disables the corresponding reader or
 apply queue. The full ISO workflow divides a 512 MiB payload ceiling across
@@ -114,7 +193,7 @@ source media and parent disks. It never deletes files.
 - [cruz-jordan](https://github.com/cruz-jordan/wimlib/blob/2a0c0d7ad70ed730f782a86103e9ff569211dcb6/README.FORK.md) inspired exposing compression effort and checking image XML.
 - [elasota CAB work](https://github.com/elasota/wimlib/commit/d697387942f31104607d6b546b0e635706b9ed37) informed E8 boundary tests. Independent WIM blocks retain the existing signed translation logic and dictionary reset.
 
-## V8.3 baseline settings in V8.4
+## V8.3 baseline settings in V8.5
 
 Use fresh output on a trusted local NTFS volume. After building, run these
 in elevated 64-bit Windows PowerShell. Use the same unmodified source as
@@ -140,7 +219,7 @@ for ApplyCapture and VirtualDisk. Use a quiescent source and an empty target.
 Zero selects the existing path. Native child environment equivalents are
 WIMLIB_CAPTURE_READERS and WIMLIB_APPLY_WORKERS. The PowerShell worker also
 enables parallel LZX decode for the apply child when ApplyWorkers is nonzero.
-GPU acceleration stays in capture. Apply uses CPU and filesystem workers.
+Apply uses CPU and filesystem workers unless -GpuApply is specified.
 
 - CaptureReaders (1-64) caps concurrent read/hash requests per capture.
   Start at up to four. Grow by two after two one-second windows with over
@@ -161,7 +240,7 @@ GPU acceleration stays in capture. Apply uses CPU and filesystem workers.
   A smaller dedupNs alone does not prove a faster build. Check actual queue
   coverage, WIM verification, edition identity and boot before deployment.
 
-## V8.4 preflight without installing updates
+## V8.5 preflight without installing updates
 
 After building, use a mounted source ISO or a local original WIM. Confirm
 the source index. Run one trial at a time. These retain the applied tree or
@@ -201,7 +280,7 @@ for other media. Leave component cleanup off for this test.
         WorkRoot = 'C:\WimTest\IsoServicing'
         KeepIndex = 2,4
         ExpectedRollupBuild = 9625
-        WimlibPath = "$PWD\wimlib-1.14.5-gpu-v8.4-windows-x86_64-bin\wimlib-imagex.exe"
+        WimlibPath = "$PWD\wimlib-1.14.5-gpu-v8.5-windows-x86_64-bin\wimlib-imagex.exe"
         V7Threads = 20
         ForceV7Output = $true
         NoProfileCache = $true

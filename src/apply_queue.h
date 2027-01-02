@@ -15,6 +15,7 @@ struct apply83_job {
 static int apply83_one(struct win32_apply_ctx *ctx, struct wim_dentry *d,
 		       enum apply83_phase phase)
 {
+	if (d->d_pipeline85 && (phase == META83 || !dentry_has_short_name(d))) return 0;
 	if (phase == META83)
 		return apply_metadata_to_file(d, ctx);
 	if (phase == FILE83)
@@ -62,8 +63,7 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 	int ret = 0;
 	bool adapt = getenv("WIMLIB_IO_ADAPTIVE") &&
 		     !strcmp(getenv("WIMLIB_IO_ADAPTIVE"), "1");
-	bool groups = adapt || (getenv("WIMLIB_FILE_GROUPS") &&
-			!strcmp(getenv("WIMLIB_FILE_GROUPS"), "1"));
+	bool groups = io85_on("WIMLIB_FILE_GROUPS");
 	unsigned target = adapt ? min(4u, limit) : limit;
 	unsigned high = 0, low = 0, linked = 0;
 	u64 tick = wgpu_now(), total = 0, idle = 0;
@@ -103,6 +103,16 @@ static int apply83_phase_run(struct list_head *list, struct win32_apply_ctx *ctx
 			bool dir = (inode->i_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 			if (phase != META83 && dir != (phase == DIR83)) {
 				cur = cur->next;
+				continue;
+			}
+			if (d->d_pipeline85 && (phase == META83 || !dentry_has_short_name(d))) {
+				ret = apply83_finish(ctx, d, phase, 0);
+				if (ret) {
+					for (unsigned i = 0; i < queued; i++)
+						WaitForThreadpoolWorkCallbacks(jobs[i].work, FALSE);
+					break;
+				}
+				cur = phase == META83 ? cur->prev : cur->next;
 				continue;
 			}
 			bool group = phase == FILE83 && groups &&

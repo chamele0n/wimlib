@@ -1,5 +1,6 @@
 #ifndef _WIMLIB_APPLY_H
 #define _WIMLIB_APPLY_H
+#define WIMLIB_EXTRACT_FLAG_FROM_PIPE   0x80000000
 
 #include "wimlib/compiler.h"
 #include "wimlib/file_io.h"

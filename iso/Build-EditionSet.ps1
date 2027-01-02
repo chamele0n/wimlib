@@ -37,11 +37,11 @@ Start-BuildStep "Servicing editions with up to $MaxConcurrentImages workers. Ada
 if($recapture){
     $hostKey=Get-EditionKey "$hostKey|$CpuCaptureThreads|$V7Threads|$V7Device"
     foreach($req in $requests){
-        $cfg=@{AdaptiveIO=[bool]$Adaptive;BufferMiB=[int][Math]::Min([double]$CaptureBufferMiB,[Math]::Floor(512/[Math]::Max(1,[Math]::Min($MaxConcurrentImages,($MaxGpuCaptures+$MaxCpuCaptures)))));WimReaders=$WimReaders;Lanes=$GpuLanes;Publish=[bool]$PublishCounters;Readers=$CaptureReaders;ApplyWorkers=$ApplyWorkers;Engine=$CaptureEngine;Threads=$V7Threads;CpuThreads=$CpuCaptureThreads;MaxGpu=$MaxGpuCaptures;MaxCpu=$MaxCpuCaptures
+        $cfg=@{IO85=$io85;AdaptiveIO=[bool]$Adaptive;BufferMiB=[int][Math]::Min([double]$CaptureBufferMiB,[Math]::Floor(512/[Math]::Max(1,[Math]::Min($MaxConcurrentImages,($MaxGpuCaptures+$MaxCpuCaptures)))));WimReaders=$WimReaders;Lanes=$GpuLanes;Publish=[bool]$PublishCounters;Readers=$CaptureReaders;ApplyWorkers=$ApplyWorkers;Engine=$CaptureEngine;Threads=$V7Threads;CpuThreads=$CpuCaptureThreads;MaxGpu=$MaxGpuCaptures;MaxCpu=$MaxCpuCaptures
             Limits=$limits;Device=$V7Device;Cache=[bool]$EnableBaseCache;CachePath=$BaseCachePath;SizeGB=$VhdMaxSizeGB;SourceHash=$identity.Source
             Cancel="$jobsRoot\cancel";Root=$jobsRoot;Parent=$PID;Resume=$ResumeFrom}
         $req|Add-Member NoteProperty Capture $cfg
-        $req.Key=Get-EditionKey "$($req.Key)|$CaptureEngine|$CaptureReaders|84|$Adaptive|$ApplyWorkers|$WimReaders|$GpuLanes|$($cfg.BufferMiB)|$VhdMaxSizeGB|$EnableBaseCache"
+        $req.Key=Get-EditionKey "$($req.Key)|$CaptureEngine|$CaptureReaders|85|$(($io85.Keys | Sort-Object | ForEach-Object {$io85[$_]}) -join ',')|$Adaptive|$ApplyWorkers|$WimReaders|$GpuLanes|$($cfg.BufferMiB)|$VhdMaxSizeGB|$EnableBaseCache"
     }
 }
 $completed=Invoke-EditionQueue $requests $jobsRoot $limits "$workParent\Edition-$hostKey.csv" $jobBudget ($SpaceReserveGB*1GB)

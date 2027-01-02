@@ -1,5 +1,11 @@
 #pragma once
 #include "live.h"
+static inline bool io85_on(const char *key)
+{
+	const char *v = getenv(key);
+	return v && !strcmp(v, "1");
+}
+
 /* GetSystemTimes counts idle time in kernel time. */
 static int capture83_cpu(u64 *last_total, u64 *last_idle)
 {

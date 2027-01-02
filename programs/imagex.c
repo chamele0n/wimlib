@@ -4500,7 +4500,7 @@ version(void)
 	);
 	tfprintf(stdout, fmt, wimlib_get_version_string());
 #ifdef _WIN32
-    tfprintf(stdout,T("Windows GPU fork 8.4 (OpenCL)\n"));
+    tfprintf(stdout,T("Windows GPU fork 8.5 (OpenCL)\n"));
 #endif
 }
 

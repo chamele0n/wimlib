@@ -5,6 +5,9 @@
 #define RES_BYTES (16u*1024u*1024u)
 #define RES_LIMIT (1024u*1024u)
 struct resident76;
+void apply85_gpu_start(void);
+void apply85_gpu_stop(void);
+int apply85_gpu_decode(const unsigned char *, const unsigned *, unsigned, unsigned char *);
 struct decode_lanes;
 unsigned long long wgpu_now(void);
 unsigned resident_limit(void);

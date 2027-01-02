@@ -17,7 +17,7 @@ struct input84 {
 	struct blob_descriptor *blob;
 	u64 ns;
 	int result, saved_errno;
-	u8 data[INPUT84_SIZE];
+	u8 *data;
 };
 
 static void CALLBACK input84_run(PTP_CALLBACK_INSTANCE instance, void *arg,
@@ -29,9 +29,11 @@ static void CALLBACK input84_run(PTP_CALLBACK_INSTANCE instance, void *arg,
 	u64 start = wgpu_now();
 	(void)instance;
 	(void)work;
+	range85_worker = true;
 	s->result = read_partial_wim_resource(&s->resource, 0,
 				 s->resource.uncompressed_size, &cb, false);
 	s->saved_errno = errno;
+	range85_worker = false;
 	s->ns = wgpu_now() - start;
 }
 
@@ -64,6 +66,9 @@ static bool input84_process(struct list_head *list, size_t offset,
 	HANDLE h = (HANDLE)_get_osfhandle(source->in_fd.fd);
 	if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK)
 		return false;
+	const char *size_hint = getenv("WIMLIB_RANGE_KIB");
+	unsigned long kib = size_hint ? strtoul(size_hint, NULL, 10) : 256;
+	size_t capacity = kib >= 256 && kib <= 4096 ? kib * 1024 : INPUT84_SIZE;
 	struct input84 *q = CALLOC(n, sizeof(*q));
 	if (!q)
 		return false;
@@ -79,8 +84,10 @@ static bool input84_process(struct list_head *list, size_t offset,
 			break;
 		}
 		filedes_init(&s->reader.in_fd, fd);
-		s->task = CreateThreadpoolWork(input84_run, s, NULL);
+		s->data = MALLOC(capacity);
+		if (s->data) s->task = CreateThreadpoolWork(input84_run, s, NULL);
 		if (!s->task) {
+			FREE(s->data);
 			_close(fd);
 			break;
 		}
@@ -94,7 +101,7 @@ static bool input84_process(struct list_head *list, size_t offset,
 	while (cur != list || count) {
 		while (cur != list && count < initialized) {
 			struct blob_descriptor *b = (void *)((u8 *)cur - offset);
-			if (b->size > INPUT84_SIZE ||
+			if (b->size > capacity ||
 			    ((b->rdesc->flags & WIM_RESHDR_FLAG_COMPRESSED) &&
 			     (b->rdesc->chunk_size != 32768 ||
 			      b->rdesc->compression_type != WIMLIB_COMPRESSION_TYPE_LZX)))
@@ -148,14 +155,15 @@ static bool input84_process(struct list_head *list, size_t offset,
 	for (unsigned i = 0; i < initialized; i++) {
 		WaitForThreadpoolWorkCallbacks(q[i].task, TRUE);
 		CloseThreadpoolWork(q[i].task);
+		FREE(q[i].data);
 		wimlib_free_decompressor(q[i].reader.decompressor);
 		_close(q[i].reader.in_fd.fd);
 	}
 	FREE(q);
 	LIVE_SET(LV_WIM_READERS, 0);
-	fwprintf(stderr, L"[input84] readers=%u queued=%llu serial=%llu bytes=%llu "
+	fwprintf(stderr, L"[input84] readers=%u queued=%llu serial=%llu bytes=%llu rangeKiB=%u "
 		 L"workerNs=%llu orderedWaitNs=%llu status=%d\n",
-		 initialized, queued, serial, bytes, busy, wait, ret);
+		 initialized, queued, serial, bytes, (unsigned)(capacity >> 10), busy, wait, ret);
 	*status = ret;
 	errno = saved;
 	return true;

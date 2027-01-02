@@ -13,7 +13,7 @@ function Invoke-ImageTool([string]$Name,[string[]]$Options){
         '"'+$_+'"'
     }) -join ' '
     foreach($k in @($si.EnvironmentVariables.Keys)){
-        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_CAPTURE_MIB','WIMLIB_WIM_READERS','WIMLIB_FILE_GROUPS','WIMLIB_IO_ADAPTIVE','WIMLIB_APPLY_WORKERS','WIMLIB_CAPTURE_READERS'){$si.EnvironmentVariables.Remove($k)}
+        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_RANGE_KIB','WIMLIB_PIPE_APPLY','WIMLIB_READY_CAPTURE','WIMLIB_ASYNC_CAPTURE','WIMLIB_FIXED_READERS','WIMLIB_CAPTURE_MIB','WIMLIB_WIM_READERS','WIMLIB_FILE_GROUPS','WIMLIB_IO_ADAPTIVE','WIMLIB_APPLY_WORKERS','WIMLIB_CAPTURE_READERS'){$si.EnvironmentVariables.Remove($k)}
     }
     $si.EnvironmentVariables['WIMLIB_GPU_METRICS']='1'
     $si.EnvironmentVariables['WIMLIB_GPU_DEVICE']=$cfg.Device
@@ -29,7 +29,28 @@ function Invoke-ImageTool([string]$Name,[string[]]$Options){
     $publisher=$null
     try {
         if($cfg.PSObject.Properties['AdaptiveIO'] -or ($cfg -is [hashtable] -and $cfg.ContainsKey('AdaptiveIO'))){
-            if($cfg.AdaptiveIO){$si.EnvironmentVariables['WIMLIB_IO_ADAPTIVE']='1'}
+            $vars=$si.EnvironmentVariables
+            if($cfg -is [hashtable] -and $cfg.ContainsKey('IO85')){
+                $t=$cfg.IO85
+                if($Name -in 'Apply','Direct'){$vars['WIMLIB_RANGE_KIB']="$($t.Range)"}
+                if($Name -eq 'Apply'){
+                    if($t.ApplyTune){$vars['WIMLIB_IO_ADAPTIVE']='1'}
+                    if($t.Pipe){$vars['WIMLIB_PIPE_APPLY']='1'}
+                    if($t.Groups){$vars['WIMLIB_FILE_GROUPS']='1'}
+                    if($t.Gpu){
+                        $vars['WIMLIB_GPU_APPLY']='1'
+                        $vars['WIMLIB_GPU_RESIDENT']='1'
+                        $vars['WIMLIB_GPU_VERIFY_BALANCED']='1'
+                        $vars['WIMLIB_GPU_MAX_GPU']='85'
+                    }
+                }
+                if($Name -eq 'Capture'){
+                    if($t.ReaderTune){$vars['WIMLIB_IO_ADAPTIVE']='1'}
+                    if($t.Ready){$vars['WIMLIB_READY_CAPTURE']='1'}
+                    if($t.Async){$vars['WIMLIB_ASYNC_CAPTURE']='1'}
+                    if($t.Fixed){$vars['WIMLIB_FIXED_READERS']='1'}
+                }
+            }elseif($cfg.AdaptiveIO){$vars['WIMLIB_IO_ADAPTIVE']='1'}
             if($Name -in 'Capture','Direct'){
                 if($Name -eq 'Capture'){$si.EnvironmentVariables['WIMLIB_CAPTURE_MIB']="$($cfg.BufferMiB)"}
                 $si.EnvironmentVariables['WIMLIB_GPU_SLOTS']="$($cfg.Lanes)"
@@ -131,6 +152,10 @@ function Get-PristineParent {
     $base=Join-Path $cfg.CachePath "base-v1-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"
     if($cfg.ApplyWorkers){$base=Join-Path $cfg.CachePath "base-v83-$($cfg.ApplyWorkers)-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"}
     if($cfg -is [hashtable] -and $cfg.ContainsKey('AdaptiveIO')){$base=Join-Path $cfg.CachePath "base-v84-$($cfg.ApplyWorkers)-$($cfg.WimReaders)-$($cfg.AdaptiveIO)-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"}
+    if($cfg -is [hashtable] -and $cfg.ContainsKey('IO85')){
+        $t=$cfg.IO85
+        $base=Join-Path $cfg.CachePath "base-v85-$($cfg.ApplyWorkers)-$($cfg.WimReaders)-$($t.Range)-$($t.Pipe)-$($t.Gpu)-$($t.Groups)-$($t.ApplyTune)-$($cfg.SourceHash)-$($job.SourceIndex)-$($cfg.SizeGB).vhdx"
+    }
     $lock=[IO.File]::Open("$base.lock",'OpenOrCreate','ReadWrite','None')
     try {
         if(!(Test-Path -LiteralPath $base)){
@@ -170,7 +195,7 @@ function Invoke-EditionCapture($Tree){
         if($properties.ContainsKey($k)){$args82+="--image-property=$k=$($properties[$k])"}
     }
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    if($cfg -is [hashtable] -and $cfg['AdaptiveIO']){$args82+='--adaptive-workers'}
+    if($cfg -is [hashtable] -and $(if($cfg.ContainsKey('IO85')){$cfg.IO85.CompressTune}else{$cfg['AdaptiveIO']})){$args82+='--adaptive-workers'}
     $diag=Invoke-ImageTool Capture $args82
     $seconds=$timer.Elapsed.TotalSeconds
     Write-EditionTiming "Capture $engine"

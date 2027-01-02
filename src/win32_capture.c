@@ -101,6 +101,27 @@ win83_can_buffer(const struct windows_file *file)
 	return !file->is_encrypted && !file->snapshot;
 }
 
+/* Asynchronous counterpart of read_winnt_stream_prefix. Preserve open-by-ID,
+ * backup intent and reparse semantics. NULL requests the normal read path. */
+void *
+win85_open_async(const struct windows_file *file)
+{
+	if (!win83_can_buffer(file) || file->path_nbytes > 65535)
+		return NULL;
+	UNICODE_STRING name = {
+		.Buffer = (wchar_t *)file->path, .Length = file->path_nbytes,
+		.MaximumLength = file->path_nbytes,
+	};
+	OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr), .ObjectName = &name };
+	IO_STATUS_BLOCK iosb;
+	HANDLE h;
+	NTSTATUS status = NtOpenFile(&h, FILE_READ_DATA | SYNCHRONIZE, &attr,
+		&iosb, FILE_SHARE_VALID_FLAGS, FILE_OPEN_REPARSE_POINT |
+		FILE_OPEN_FOR_BACKUP_INTENT | FILE_SEQUENTIAL_ONLY |
+		(file->is_file_id ? FILE_OPEN_BY_FILE_ID : 0));
+	return NT_SUCCESS(status) ? h : NULL;
+}
+
 /* Allocate a structure to describe the location of a data stream by path.  */
 static struct windows_file *
 alloc_windows_file(const wchar_t *path, size_t path_nchars,

@@ -93,6 +93,7 @@ struct data_range {
 #ifdef _WIN32
 /* V7 opt-in decoder for complete, independent 32 KiB LZX chunks.
  * Keep I/O, callbacks, hashing, and error propagation on the caller. */
+static _Thread_local bool range85_worker;
 struct decode_batch {
 	struct wimlib_decompressor *decoder[16];
 	unsigned count, capacity;
@@ -462,7 +463,7 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 	if (ctype == WIMLIB_COMPRESSION_TYPE_LZX && chunk_size == 32768 &&
 	    !rdesc->is_pipable && !alt_chunk_table && !recover_data &&
 	    num_ranges == 1 && first_offset == 0 &&
-	    last_offset == rdesc->uncompressed_size - 1 && num_chunks > 8) {
+	    last_offset == rdesc->uncompressed_size - 1 && num_chunks > 8 && !range85_worker) {
 		const char *parallel = getenv("WIMLIB_GPU_PARALLEL_DECODE");
 		if (parallel && !strcmp(parallel, "1")) {
 			const char *hint=getenv("WIMLIB_GPU_DECODE_BATCH");
@@ -515,19 +516,23 @@ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
 			unsigned requested = tune_decoders();
 			batch->count = min(width,min(batch->capacity, requested));
 			LIVE_SET(LV_DEC,batch->count);
-            if(!batch->team)batch->team=wgpu_team_create();
-            wgpu_team_start(batch->team,decode_lane,batch,batch->count,pending!=0);
+            int device85 = apply85_gpu_decode(batch->compressed, batch->offsets,
+                                              width, batch->decoded);
+            if (!device85) {
+                if(!batch->team)batch->team=wgpu_team_create();
+                wgpu_team_start(batch->team,decode_lane,batch,batch->count,pending!=0);
+            }
             ret=0;
             for(unsigned k=0;k<pending && !ret;k++){
                 ret=consume_chunk(cb,prior+k*32768,32768);
                 LIVE_ADD(LV_VERIFY_Q,-1);
             }
-            wgpu_team_wait(batch->team);
+            if (!device85) wgpu_team_wait(batch->team);
             if(ret)goto out_cleanup;
             pending=0;
 			if (tick) tune_decode_time(wgpu_io_start() - tick);
 			wgpu_io_stop(2, tick);
-			for (unsigned k = 0; k < batch->count; k++) {
+			for (unsigned k = 0; !device85 && k < batch->count; k++) {
 				ret = batch->error[k];
 				if (ret)
 					goto out_cleanup;

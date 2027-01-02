@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.4-windows-x86_64-bin\wimlib-imagex.exe",
+    [string]$Exe="$PSScriptRoot\wimlib-1.14.5-gpu-v8.5-windows-x86_64-bin\wimlib-imagex.exe",
     [string]$WorkRoot=$env:TEMP,
     [switch]$TestQueues,
     [switch]$RequireGpu
@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 $Exe=(Get-Item -LiteralPath $Exe).FullName
 if($TestQueues -and !$PSBoundParameters.ContainsKey('WorkRoot')){$WorkRoot="$env:SystemDrive\WimTest\Release"}
 [void](New-Item -ItemType Directory -Force -Path $WorkRoot)
-$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim84-'+[guid]::NewGuid().ToString('N')))).FullName
+$root=(New-Item -ItemType Directory -Path (Join-Path $WorkRoot ('Wim85-'+[guid]::NewGuid().ToString('N')))).FullName
 Write-Host "Smoke test data and logs in $root"
 function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFailure) {
     $start=New-Object System.Diagnostics.ProcessStartInfo
@@ -21,14 +21,22 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
     $start.RedirectStandardError=$true
     $start.RedirectStandardOutput=$true
     foreach($k in @($start.EnvironmentVariables.Keys)){
-        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_IO_ADAPTIVE','WIMLIB_WIM_READERS','WIMLIB_CAPTURE_MIB','WIMLIB_FILE_GROUPS','WIMLIB_CAPTURE_READERS','WIMLIB_APPLY_WORKERS'){$start.EnvironmentVariables.Remove($k)}
+        if($k -like 'WIMLIB_GPU*' -or $k -in 'WIMLIB_READY_CAPTURE','WIMLIB_FIXED_READERS','WIMLIB_ASYNC_CAPTURE','WIMLIB_PIPE_APPLY','WIMLIB_RANGE_KIB','WIMLIB_IO_ADAPTIVE','WIMLIB_WIM_READERS','WIMLIB_CAPTURE_MIB','WIMLIB_FILE_GROUPS','WIMLIB_CAPTURE_READERS','WIMLIB_APPLY_WORKERS'){$start.EnvironmentVariables.Remove($k)}
     }
     if($TestQueues){$start.EnvironmentVariables['WIMLIB_IO_ADAPTIVE']='1'}
-    if($Name -eq 'cpu-direct'){$start.EnvironmentVariables['WIMLIB_WIM_READERS']='4'}
-    if($TestQueues -and $Name -like '*-capture'){$start.EnvironmentVariables['WIMLIB_CAPTURE_READERS']='8'}
+    if($Name -eq 'cpu-direct'){$start.EnvironmentVariables['WIMLIB_RANGE_KIB']='1024';$start.EnvironmentVariables['WIMLIB_WIM_READERS']='4'}
+    if($TestQueues -and $Name -like '*-capture'){$start.EnvironmentVariables['WIMLIB_CAPTURE_READERS']='8'
+        $start.EnvironmentVariables['WIMLIB_READY_CAPTURE']='1'
+        $start.EnvironmentVariables['WIMLIB_ASYNC_CAPTURE']='1'
+    }
     if($TestQueues -and $Name -like '*-apply'){
         $start.EnvironmentVariables['WIMLIB_WIM_READERS']='4'
         $start.EnvironmentVariables['WIMLIB_APPLY_WORKERS']='4'
+        $start.EnvironmentVariables['WIMLIB_PIPE_APPLY']='1'
+        if($Name -eq 'hardware-apply'){
+            $start.EnvironmentVariables['WIMLIB_GPU_APPLY']='1'
+            $start.EnvironmentVariables['WIMLIB_GPU_RESIDENT']='1'
+        }
         $start.EnvironmentVariables['WIMLIB_GPU_PARALLEL_DECODE']='1'
         $start.EnvironmentVariables['WIMLIB_GPU_DECODERS']='4'
         $start.EnvironmentVariables['WIMLIB_GPU_DECODE_BATCH']='64'
@@ -55,6 +63,9 @@ function Invoke-ReleaseCase([string]$Name,[string[]]$Arguments,[switch]$ExpectFa
         if($TestQueues -and $Name -like '*-apply' -and ($text -notmatch '\[input84\] readers=\d+ queued=[1-9]' -or $text -notmatch 'asyncWrites=[1-9]' -or $text -notmatch 'phase=2 queued=[1-9]')){
             throw "Missing apply work in $root\$Name.err"
         }
+        if($TestQueues -and $Name -like '*-capture' -and $text -notmatch '\[capture85\] ready=1 async=[1-9]'){throw "Async capture inactive. See $root\$Name.err"}
+        if($TestQueues -and $Name -like '*-apply' -and $text -notmatch '\[pipe85\] scheduled=[1-9]\d* finished=[1-9]'){throw "Pipeline inactive. $($text -split '[\r\n]+' -match '^\[pipe85\]') See $root\$Name.err"}
+        if($TestQueues -and $Name -eq 'hardware-apply' -and $text -notmatch '\[decode85\] gpuChunks=[1-9]'){throw "GPU decode unconfirmed. See $root\$Name.err"}
         if($Name -eq 'cpu-direct' -and $text -notmatch '\[input84\] readers=\d+ queued=[1-9]'){throw 'Direct reader inactive'}
         Write-Host "Passed $Name"
     } finally {$proc.Dispose()}
@@ -68,13 +79,17 @@ for($i=0;$i -lt 128;$i++){
     [IO.File]::WriteAllBytes("$($source.FullName)\$i.bin",$data)
 }
 if($TestQueues){
+    # Exercise the DOS alias path on volumes with short-name creation enabled.
+    [IO.File]::WriteAllText("$root\source\pipeline long filename.txt",'unique pipeline fixture')
     Copy-Item "$root\source\1.bin" "$root\source\duplicate.bin"
     [void](New-Item -ItemType Directory -Path "$root\source\nested\empty")
     [void](New-Item -ItemType HardLink -Path "$root\source\nested\link.bin" -Target "$root\source\0.bin")
     Set-Content -LiteralPath "$root\source\nested\link.bin" -Stream probe -Value 'ADS83' -Encoding ASCII -NoNewline
     [IO.File]::WriteAllBytes("$root\source\empty.bin",[byte[]]@())
-    $big=New-Object byte[] (1MB+17)
+    $big=New-Object byte[] (4MB+17)
     $rng.NextBytes($big)
+    # Make some full chunks compressible so the LZX decoder actually runs.
+    for($offset=0;$offset -lt 4MB;$offset+=32768){[Array]::Clear($big,$offset,8192)}
     foreach($len in 32767,32768,32769,65541){
         $edge=New-Object byte[] $len
         for($i=0;$i -lt $len;$i+=17){$edge[$i]=232}
@@ -95,6 +110,8 @@ foreach($mode in $cases){
     Invoke-ReleaseCase "$mode-apply" @('apply',"$mode.wim",'1',"out-$mode")
     if($TestQueues){
         $dest="$root\out-$mode"
+        $originalTime=(Get-Item -LiteralPath "$root\source\10.bin").LastWriteTimeUtc
+        if((Get-Item -LiteralPath "$dest\10.bin").LastWriteTimeUtc -ne $originalTime){throw "$mode timestamp mismatch"}
         if(!(Test-Path "$dest\nested\empty" -PathType Container)){throw "Missing empty directory"}
         if((Get-Content -LiteralPath "$dest\nested\link.bin" -Stream probe -Raw) -cne 'ADS83'){throw "Missing stream"}
         foreach($leaf in 'link.bin','large.bin'){

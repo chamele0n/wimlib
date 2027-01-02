@@ -81,7 +81,7 @@ if($policy.Enabled){
     if(!$PSBoundParameters.ContainsKey('Layout')){$Layout=$policy.Layout}
     if(!$PSBoundParameters.ContainsKey('Quality')){$Quality=$policy.Quality}
     if($MaxThreads -or !$PSBoundParameters.ContainsKey('Threads')){$Threads=$policy.Ceiling}
-    Write-Host "V8.4 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
+    Write-Host "V8.5 adaptive $($policy.Profile), ceiling $Threads. Samples every second."
 }
 if($Quality -contains 'Paired' -and !$PSBoundParameters.ContainsKey('Layout')){$Layout='Compact'}
 if($Avx2Parser -and $ScalarParser){throw 'Choose one parser.'}
@@ -92,7 +92,7 @@ if($PackOffsets -and ($Backend -ne 'OpenCL' -or $Quality -ne 'Short' -or $Layout
     throw 'Use -PackOffsets with OpenCL, Short and Compact only.'
 }
 if (!$Exe) {
-    $found=@(Get-ChildItem "$PSScriptRoot\wimlib-1.14.5-gpu-v8.4-windows-x86_64-bin\wimlib-imagex.exe" -File)
+    $found=@(Get-ChildItem "$PSScriptRoot\wimlib-1.14.5-gpu-v8.5-windows-x86_64-bin\wimlib-imagex.exe" -File)
     if ($found.Count -ne 1) { throw 'Build first or pass -Exe with the path to your experimental wimlib-imagex.exe.' }
     $Exe=$found[0].FullName
 }

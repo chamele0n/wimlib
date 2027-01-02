@@ -6,6 +6,31 @@ V1 through V6 are reconstructed from the saved source snapshots and test
 reports. These labels describe prototypes, not Git tags or upstream releases.
 Add new fork changes at the top, including verification status.
 
+## 8.5 - Windows filesystem pipeline preview
+
+- Add opt-in per-file creation, write and metadata jobs for eligible verified
+  streams on fresh staging trees. Preserve directory ordering, serialize
+  special cases and drain every submitted task before returning errors.
+- Fix zero scheduled jobs on short-name-heavy images. Resolve DOS aliases
+  serially and pipeline verified writes and metadata for eligible files.
+  Report the precreated subset in the pipeline summary.
+- Allow capture to consume completed reads out of order, with bounded bypass,
+  single-threaded deduplication and a separate optional completion-port reader.
+- Add independent controls for apply, capture reads, compression and plain
+  hard-link groups. Check sustained slowdowns against comparable file sizes.
+- Add experimental GPU-assisted LZX apply with CPU retry, existing host digest
+  checks, duty control and coverage reporting. Expand the optional CPU range
+  reader from 256 KiB to a selectable ceiling of 4 MiB per reader.
+- Record queue, file latency and GPU coverage in round-trip logs and CSV.
+  Extend release checks for asynchronous reads, pipeline output, timestamps,
+  alternate streams, hard links, GPU decode and direct export.
+- V8.4 reference on Server 2019 index 2 with 16 readers and 64 MiB was
+  233.319 s apply, 113.929 s capture and 375.375 s total. V8.3's best
+  was 349.626 s total. These single runs do not isolate a version effect.
+- PowerShell fixtures and isolated native queue checks passed locally.
+  CLANG64, actual GPU decoding, full servicing and Windows Setup remain
+  to be validated on the target machine.
+
 ## 8.4 - Experimental Windows WIM reads and adaptive filesystem queues
 
 - Add opt-in range reads for small standalone resources with private file

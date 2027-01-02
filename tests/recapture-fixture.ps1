@@ -15,8 +15,14 @@ class Fixture {
     if(Environment.GetEnvironmentVariable("WIMLIB_IO_ADAPTIVE")=="1"){
       if(a[0]=="capture" && (Array.IndexOf(a,"--adaptive-workers")<0 ||
          Environment.GetEnvironmentVariable("WIMLIB_CAPTURE_MIB")!="128" ||
+         Environment.GetEnvironmentVariable("WIMLIB_READY_CAPTURE")!="1" ||
+         Environment.GetEnvironmentVariable("WIMLIB_ASYNC_CAPTURE")!="1" ||
          Environment.GetEnvironmentVariable("WIMLIB_GPU_SLOTS")!="5"))return 12;
-      if(a[0]=="apply" && Environment.GetEnvironmentVariable("WIMLIB_WIM_READERS")!="4")return 13;
+      if(a[0]=="apply" && (Environment.GetEnvironmentVariable("WIMLIB_WIM_READERS")!="8" ||
+         Environment.GetEnvironmentVariable("WIMLIB_PIPE_APPLY")!="1" ||
+         Environment.GetEnvironmentVariable("WIMLIB_RANGE_KIB")!="1024" ||
+         Environment.GetEnvironmentVariable("WIMLIB_GPU_APPLY")!="1" ||
+         Environment.GetEnvironmentVariable("WIMLIB_FILE_GROUPS")!=null))return 13;
     }else if(a[0]=="capture" && Path.GetFileName(a[2])=="install.wim")return 14;
     switch(a[0]){
     case "info":
@@ -61,5 +67,5 @@ foreach($name in 'Test-EditionRoundTrip','EditionWorker'){
 Add-Content "$testRoot\EditionPolicy.ps1" 'function Get-EditionSample { @{CPU=20;RAM=40;Disk=3;GPU=5} }'
 Set-Content "$runRoot\input" 'test'
 & "$testRoot\Test-EditionRoundTrip.ps1" -MetadataOnly -SourceWim "$runRoot\input" -Exe $program -WorkRoot "$runRoot\RoundTrip"
-& "$testRoot\Test-EditionRoundTrip.ps1" -SourceWim "$runRoot\input" -Exe $program -CaptureEngine GPU -CaptureReaders 8 -ApplyWorkers 4 -Adaptive -CaptureBufferMiB 128 -GpuLanes 5 -DiscardOutputWim -WorkRoot "$runRoot\RoundTrip"
+& "$testRoot\Test-EditionRoundTrip.ps1" -SourceWim "$runRoot\input" -Exe $program -CaptureEngine GPU -CaptureReaders 8 -ApplyWorkers 4 -Adaptive -PipelineApply -GpuApply -ReadyCapture -AsyncCapture -RangeKiB 1024 -CaptureBufferMiB 128 -GpuLanes 5 -DiscardOutputWim -WorkRoot "$runRoot\RoundTrip"
 'Parent/worker grant and verification passed.'

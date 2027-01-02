@@ -77,6 +77,10 @@ struct wim_dentry {
 
 	/* Temporary flag; always reset to 0 when done using.  */
 	u16 d_tmp_flag : 1;
+#ifdef _WIN32
+	/* Initialized for every Win32 extraction, never serialized. */
+	u16 d_pipeline85 : 1;
+#endif
 
 	/* Used by wimlib_update_image()  */
 	u16 d_is_orphan : 1;

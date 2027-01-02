@@ -55,6 +55,7 @@ struct win32_apply_ctx {
 	/* Extract flags, the pointer to the WIMStruct, etc.  */
 	struct apply_ctx common;
 	struct write83_queue *writes;
+	struct pipe85 *pipeline;
 
 	/* WIMBoot information, only filled in if WIMLIB_EXTRACT_FLAG_WIMBOOT
 	 * was provided  */
@@ -1967,7 +1968,8 @@ create_nondirectories(struct list_head *dentry_list, struct win32_apply_ctx *ctx
 			continue;
 		/* Call create_nondirectory() only once per inode  */
 		if (dentry == inode_first_extraction_dentry(inode)) {
-			ret = create_nondirectory(inode, ctx);
+			ret = dentry->d_pipeline85 && !dentry_has_short_name(dentry)
+				? 0 : create_nondirectory(inode, ctx);
 			ret = check_apply_error(dentry, ctx, ret);
 			if (ret)
 				return ret;
@@ -3218,7 +3220,7 @@ apply_metadata(struct list_head *dentry_list, struct win32_apply_ctx *ctx)
 	 * problems with attributes, timestamps, or security descriptors.  */
 	list_for_each_entry_reverse(dentry, dentry_list, d_extraction_list_node)
 	{
-		ret = apply_metadata_to_file(dentry, ctx);
+		ret = dentry->d_pipeline85 ? 0 : apply_metadata_to_file(dentry, ctx);
 		ret = check_apply_error(dentry, ctx, ret);
 		if (ret)
 			return ret;
@@ -3230,6 +3232,7 @@ apply_metadata(struct list_head *dentry_list, struct win32_apply_ctx *ctx)
 }
 
 #include "apply_queue.h"
+#include "apply_pipeline85.h"
 
 /* Issue warnings about problems during the extraction for which warnings were
  * not already issued (due to the high number of potential warnings if we issued
@@ -3299,6 +3302,10 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 	bool trace = wgpu_metrics_enabled() || workers;
 	u64 t = wgpu_now();
 	ctx->writes = NULL;
+	ctx->pipeline = NULL;
+	struct wim_dentry *entry85;
+	list_for_each_entry(entry85, dentry_list, d_extraction_list_node)
+		entry85->d_pipeline85 = false;
 	if (workers > APPLY83_MAX)
 		workers = 0;
 
@@ -3330,6 +3337,7 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 		goto out;
 
 	t = wgpu_now();
+	pipe85_open(ctx, workers);
 	ret = apply83_phase_run(dentry_list, ctx, workers, FILE83);
 	if (trace)
 		fwprintf(stderr, L"[apply83] filesNs=%llu status=%d\n",
@@ -3342,9 +3350,9 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 		goto out;
 
 	struct read_blob_callbacks cbs = {
-		.begin_blob	= win32_begin_extract_blob,
-		.continue_blob	= win32_extract_chunk,
-		.end_blob	= win32_end_extract_blob,
+		.begin_blob	= pipe85_begin,
+		.continue_blob	= pipe85_chunk,
+		.end_blob	= pipe85_end,
 		.ctx		= ctx,
 	};
 	if (workers > 1 && !(ctx->common.extract_flags & (WIMLIB_EXTRACT_FLAG_WIMBOOT | COMPACT_FLAGS)))
@@ -3352,7 +3360,10 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 	t = wgpu_now();
 	if (trace)
 		wgpu_io_begin();
+	apply85_gpu_start();
 	ret = extract_blob_list(&ctx->common, &cbs);
+	apply85_gpu_stop();
+	ret = pipe85_close(ctx, ret);
 	ret = write83_drain(ctx->writes, ret);
 	if (trace) {
 		wgpu_io_end();
@@ -3394,6 +3405,7 @@ win32_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
 
 	do_warnings(ctx);
 out:
+	ret = pipe85_close(ctx, ret);
 	close_target_directory(ctx);
 	if (ctx->target_ntpath.Buffer)
 		HeapFree(GetProcessHeap(), 0, ctx->target_ntpath.Buffer);

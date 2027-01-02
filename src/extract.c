@@ -66,7 +66,7 @@
 #include "wimlib/xattr.h"
 #include "wimlib/xml.h"
 
-#define WIMLIB_EXTRACT_FLAG_FROM_PIPE   0x80000000
+/* FROM_PIPE is shared with the Windows apply backend. */
 #define WIMLIB_EXTRACT_FLAG_IMAGEMODE   0x40000000
 
 /* Keep in sync with wimlib.h  */
